@@ -19,7 +19,11 @@ const arenaSize = 64 << 20
 
 // arena is the memory of translated code: the stubs, then blocks, one
 // after the other until it is full; then it starts over after the
-// stubs. Pages are writable only while the translator writes them.
+// stubs. Code is never writable and executable at once: it is writable
+// only while the translator writes it (reserveCode, writable,
+// executable): the pages written, for the whole process (mprotect); on
+// macOS where threads switch MAP_JIT memory, the arena, for the
+// translator's thread alone.
 type arena struct {
 	mem   []byte
 	base  uintptr
@@ -30,10 +34,12 @@ type arena struct {
 	start int
 	// fresh: code was written since translated code last ran.
 	fresh bool
+	// state is the memory of the CPU's state (newState).
+	state []byte
 }
 
 func newArena() (*arena, error) {
-	mem, err := syscall.Mmap(-1, 0, arenaSize, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+	mem, err := reserveCode()
 	if err != nil {
 		return nil, fmt.Errorf("translate: reserving code memory: %w", err)
 	}
@@ -82,23 +88,49 @@ func (a *arena) place(t translation) (uintptr, bool, error) {
 func (a *arena) reset() { a.used = a.start }
 
 // write puts words at byte offset off, through a writable window over
-// the pages they cover.
-func (a *arena) write(off int, words []uint32) error {
+// the pages they cover, closed again whatever happens meanwhile.
+func (a *arena) write(off int, words []uint32) (err error) {
 	page := syscall.Getpagesize()
 	lo := off &^ (page - 1)
 	hi := (off + 4*len(words) + page - 1) &^ (page - 1)
 	win := a.mem[lo:hi]
-	if err := syscall.Mprotect(win, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
-		return fmt.Errorf("translate: making code memory writable: %w", err)
+	if err := writable(win); err != nil {
+		return err
 	}
+	defer func() {
+		if e := executable(win); err == nil {
+			err = e
+		}
+	}()
 	for i, w := range words {
 		binary.LittleEndian.PutUint32(a.mem[off+4*i:], w)
 	}
 	syncCode(a.base+uintptr(off), a.base+uintptr(off+4*len(words)))
+	a.fresh = true
+	return nil
+}
+
+// reserveProtected reserves the arena's address space, inaccessible
+// until the translator writes it.
+func reserveProtected() ([]byte, error) {
+	return syscall.Mmap(-1, 0, arenaSize, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+}
+
+// protectWritable makes the arena's pages win writable, and not
+// executable, for the translator to write them.
+func protectWritable(win []byte) error {
+	if err := syscall.Mprotect(win, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
+		return fmt.Errorf("translate: making code memory writable: %w", err)
+	}
+	return nil
+}
+
+// protectExecutable makes the arena's pages win executable again, and
+// not writable.
+func protectExecutable(win []byte) error {
 	if err := syscall.Mprotect(win, syscall.PROT_READ|syscall.PROT_EXEC); err != nil {
 		return fmt.Errorf("translate: making code executable: %w", err)
 	}
-	a.fresh = true
 	return nil
 }
 
@@ -129,5 +161,24 @@ func (a *arena) release() error {
 	}
 	err := syscall.Munmap(a.mem)
 	a.mem = nil
+	if a.state != nil {
+		if e := syscall.Munmap(a.state); err == nil {
+			err = e
+		}
+		a.state = nil
+	}
 	return err
+}
+
+// newState maps the memory of a CPU's state: zero pages the system
+// gives as they are first touched, so that the link slots cost memory
+// only as they are taken (the garbage collector would clear a reused
+// allocation all through). It goes with the arena (release).
+func (a *arena) newState() (*state, error) {
+	mem, err := syscall.Mmap(-1, 0, int(unsafe.Sizeof(state{})), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+	if err != nil {
+		return nil, fmt.Errorf("translate: mapping the state: %w", err)
+	}
+	a.state = mem
+	return (*state)(unsafe.Pointer(unsafe.SliceData(mem))), nil
 }
