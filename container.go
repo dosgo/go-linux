@@ -29,11 +29,17 @@ const imageRoot = "/run/go-linux/root"
 // so that a program finds its own host without asking a name server,
 // which a machine without a network would wait for in vain.
 const enterRoot = `set -e
-image=$1.image changes=$1.changes
+image=$1.image changes=$1.changes disk=$4
 mkdir -p "$1" "$image" "$changes"
 mount -t erofs -o ro /dev/wda "$image"
-mount -t tmpfs -o mode=755,size=80% tmpfs "$changes"
-mkdir "$changes/upper" "$changes/work"
+if [ -n "$disk" ]; then
+  [ -e /dev/loop0 ] || mknod /dev/loop0 b 7 0
+  losetup /dev/loop0 "$disk"
+  mount -t ext4 -o rw,commit=5 /dev/loop0 "$changes"
+else
+  mount -t tmpfs -o mode=755,size=80% tmpfs "$changes"
+fi
+mkdir -p "$changes/upper" "$changes/work"
 mount -t overlay overlay -o "lowerdir=$image,upperdir=$changes/upper,workdir=$changes/work" "$1"
 mkdir -p "$1/proc" "$1/sys" "$1/dev" "$1/etc"
 [ -d "$1/tmp" ] || mkdir -m 1777 "$1/tmp"
@@ -63,7 +69,11 @@ func (vm *Machine) enterImage(ctx context.Context) error {
 	if err := vm.installGuestEnd(ctx); err != nil {
 		return err
 	}
-	if err := vm.runSystem(ctx, "sh", "-c", enterRoot, "sh", imageRoot, guestInit, vm.config.Network.Name); err != nil {
+	diskPath := ""
+	if vm.config.RootDiskImage != "" {
+		diskPath = "/run/go-linux/hostdisk/" + vm.config.RootDiskImage
+	}
+	if err := vm.runSystem(ctx, "sh", "-c", enterRoot, "sh", imageRoot, guestInit, vm.config.Network.Name, diskPath); err != nil {
 		return fmt.Errorf("linux: the image's root: %w", err)
 	}
 	return nil

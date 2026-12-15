@@ -2,6 +2,7 @@ package hostfs
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -183,7 +184,22 @@ func (d *Dir) Open(path string, flags p9.OpenFlags) (p9.File, error) {
 }
 
 func (d *Dir) Create(path string, perm uint32) (p9.File, error) {
-	return d.open(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, fs.FileMode(perm).Perm())
+	f, err := d.open(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, fs.FileMode(perm).Perm())
+	if err != nil {
+		return nil, err
+	}
+	name, err := local(path)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	// Android applies the app umask (077) to created files; restore the
+	// guest's requested mode (e.g. 0755 for executables).
+	if err := d.root.Chmod(name, fs.FileMode(perm).Perm()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 func (d *Dir) Mkdir(path string, perm uint32) error {
@@ -280,7 +296,42 @@ func (d *Dir) Link(target, path string) error {
 	if err != nil {
 		return err
 	}
-	return d.root.Link(oldName, newName)
+	err = d.root.Link(oldName, newName)
+	if err == nil {
+		return nil
+	}
+	// Android app storage refuses hard links (even in the app's own files
+	// directory). Fall back to an independent copy of the regular file so
+	// packages whose binaries are hard links still install correctly.
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	fi, statErr := d.root.Lstat(oldName)
+	if statErr != nil {
+		return statErr
+	}
+	if !fi.Mode().IsRegular() {
+		return err
+	}
+	in, openErr := d.root.Open(oldName)
+	if openErr != nil {
+		return openErr
+	}
+	defer in.Close()
+	out, createErr := d.root.OpenFile(newName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fi.Mode().Perm())
+	if createErr != nil {
+		return createErr
+	}
+	_, copyErr := io.Copy(out, in)
+	closeErr := out.Close()
+	if copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		_ = d.root.Remove(newName)
+		return copyErr
+	}
+	return d.root.Chmod(newName, fi.Mode().Perm())
 }
 
 func (d *Dir) SetAttr(path string, attr p9.SetAttr) error {

@@ -147,15 +147,39 @@ const (
 	mountHelper = "/usr/bin/kwbox"
 )
 
+// mountState is the one 9p server a machine's host mounts share.
+type mountState struct{ server *p9.Server }
+
+// mountServer returns the machine's 9p server, starting it on the vsock
+// port the first time a mount needs it. The port can be listened on once
+// per machine, so base mounts and the image root's mounts share it.
+func (vm *Machine) mountServer() (*p9.Server, error) {
+	if vm.mounts != nil {
+		return vm.mounts.server, nil
+	}
+	server := p9.NewServer()
+	if err := vm.kernel.ListenVsock(p9.Port, func(c *vsock.Conn) { server.Serve(c) }); err != nil {
+		return nil, fmt.Errorf("linux: %w", err)
+	}
+	vm.mounts = &mountState{server: server}
+	return server, nil
+}
+
 // mount mounts the Config's host file systems in the booting guest.
 // stale are the mount points of the machine a restored guest was saved
 // from.
 func (vm *Machine) mount(ctx context.Context, stale []string, mounts []resolvedMount) error {
+	return vm.mountAt(ctx, vm.root(), stale, mounts)
+}
+
+// mountAt mounts mounts at root+path, where root is the guest's image root
+// or "" for the base system.
+func (vm *Machine) mountAt(ctx context.Context, root string, stale []string, mounts []resolvedMount) error {
 	// The saved machine's mounts lost their file server with it: they
 	// are detached, the last mounted first, before the Config's are
 	// mounted, maybe at the same paths.
 	for i := len(stale) - 1; i >= 0; i-- {
-		err := vm.runSystem(ctx, "umount", "-l", vm.root()+stale[i])
+		err := vm.runSystem(ctx, "umount", "-l", root+stale[i])
 		var failed *ExitError
 		if errors.As(err, &failed) {
 			// The guest's own doing: it had unmounted the path, or
@@ -171,13 +195,13 @@ func (vm *Machine) mount(ctx context.Context, stale []string, mounts []resolvedM
 	if len(mounts) == 0 {
 		return nil
 	}
-	server := p9.NewServer()
-	if err := vm.kernel.ListenVsock(p9.Port, func(c *vsock.Conn) { server.Serve(c) }); err != nil {
-		return fmt.Errorf("linux: %w", err)
+	server, err := vm.mountServer()
+	if err != nil {
+		return err
 	}
 	for _, m := range mounts {
 		export := server.Add(m.fs, m.readOnly)
-		args := []string{mountHelper, "9p", export.Name(), vm.root() + m.path}
+		args := []string{mountHelper, "9p", export.Name(), root + m.path}
 		if m.readOnly {
 			args = append(args, "ro")
 		}

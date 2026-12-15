@@ -1,4 +1,4 @@
-//go:build linux && arm64
+//go:build (linux || android) && arm64
 
 // Command guest is the guest's end of go-linux: the program a machine
 // puts into its guest, under five names.
