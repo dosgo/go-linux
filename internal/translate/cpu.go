@@ -12,6 +12,7 @@ import (
 	"hash/maphash"
 	mathbits "math/bits"
 	"sort"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -49,8 +50,7 @@ const (
 // yield) regularly.
 const maxRun = 1 << 16
 
-// CPU is the guest CPU of one kernel. It is not safe for concurrent
-// use: the kernel has one CPU and calls it from one task at a time.
+// CPU translates one guest CPU. The host must serialize calls on each CPU.
 type CPU struct {
 	st    *state
 	arena *arena
@@ -63,6 +63,10 @@ type CPU struct {
 	// mem is the kernel's memory as of the current Run.
 	mem  []byte
 	base uintptr
+
+	// SMP CPUs share the IC IVAU counter, but own their translation caches.
+	epochAddr uint64
+	seenEpoch uint64
 
 	blocks []block
 	// freeBlocks: dropped records without code, whose slots may serve
@@ -191,6 +195,30 @@ func New() (*CPU, error) {
 	return c, nil
 }
 
+// NewShared returns a translator for a vCPU sharing guest RAM. epochAddr
+// is the kernel-exported linear address of the IC IVAU counter.
+func NewShared(epochAddr uint64) (*CPU, error) {
+	if epochAddr == 0 || epochAddr&7 != 0 {
+		return nil, fmt.Errorf("translate: invalid code epoch address %#x", epochAddr)
+	}
+	c, err := New()
+	if err != nil {
+		return nil, err
+	}
+	c.epochAddr = epochAddr
+	return c, nil
+}
+
+func (c *CPU) checkCodeEpoch() {
+	epoch := atomic.LoadUint64((*uint64)(unsafe.Pointer(&c.mem[c.epochAddr])))
+	if epoch != c.seenEpoch {
+		c.seenEpoch = epoch
+		c.st.misc[miscCodeEpochSeen] = epoch
+		c.FlushAll()
+		c.resetArena()
+	}
+}
+
 // Close gives back the memory of the translated code and of the state.
 // The CPU must not run again; its counters stay.
 func (c *CPU) Close() error {
@@ -296,6 +324,12 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 		c.FlushAll()
 	}
 	c.mem = mem
+	if c.epochAddr != 0 {
+		if len(mem) < 8 || c.epochAddr > uint64(len(mem)-8) {
+			panic("translate: code epoch is outside guest memory")
+		}
+		c.st.misc[miscCodeEpochPtr] = uint64(c.base) + c.epochAddr
+	}
 	left := c.le64(cpu + cpuBudget)
 	if left == 0 {
 		return c.event(cpu, evBudget, left)
@@ -324,6 +358,13 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 			c.storeRegs(regs)
 			return c.event(cpu, evBudget, left)
 		}
+		if c.epochAddr != 0 {
+			if _, pending := c.irqWord(cpu); pending {
+				c.storeRegs(regs)
+				return c.event(cpu, evInterrupt, left)
+			}
+			c.checkCodeEpoch()
+		}
 		b := c.lookup(cpu, c.pc)
 		if b == nil || b.n == 0 {
 			ev, ok := c.cold(cpu, regs, &left, kwemu)
@@ -345,7 +386,7 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 		pc := c.st.misc[miscPC]
 		at := pc // for exitMiss, the access's host address
 		switch reason {
-		case exitBudget, exitLoopIRQ, exitMiss, exitStep:
+		case exitBudget, exitPoll, exitLoopIRQ, exitMiss, exitStep:
 			// pc is a host address in a block: the block charged its
 			// instructions on entry, and gives back those it did not
 			// retire.
@@ -353,7 +394,7 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 			n := int(hb.n)
 			k := 0
 			switch reason {
-			case exitBudget: // before the block's first instruction
+			case exitBudget, exitPoll: // before the block's first instruction
 				if hb.metered {
 					k = c.siteAt(hb, uintptr(pc)-c.code(hb)) // the meter of instruction k
 				}
@@ -385,6 +426,8 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 		switch reason {
 		case exitLookup:
 			c.stats.Lookups++
+		case exitPoll:
+			// The next iteration services the IRQ or code invalidation.
 		case exitBudget:
 			if left == 0 {
 				continue
@@ -440,8 +483,11 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 // when there is none), and whether it is set.
 func (c *CPU) irqWord(cpu uint64) (uintptr, bool) {
 	p := c.le64(cpu + cpuIRQ)
-	if p == 0 || p+4 > uint64(len(c.mem)) || p&3 != 0 {
+	if p == 0 || len(c.mem) < 4 || p > uint64(len(c.mem)-4) || p&3 != 0 {
 		return uintptr(unsafe.Pointer(&c.st.misc[miscZero])), false
+	}
+	if c.epochAddr != 0 {
+		return c.base + uintptr(p), atomic.LoadUint32((*uint32)(unsafe.Pointer(&c.mem[p]))) != 0
 	}
 	return c.base + uintptr(p), c.le32(p) != 0
 }
@@ -493,7 +539,7 @@ func (c *CPU) cold(cpu, regs uint64, left *uint64, kwemu func() uint32) (uint32,
 	n := min(len(code)/4, maxBlock)
 	k := 0
 	for k < n {
-		if w := binary.LittleEndian.Uint32(code[4*k:]); exclusiveWord(w) {
+		if w := binary.LittleEndian.Uint32(code[4*k:]); c.epochAddr == 0 && exclusiveWord(w) {
 			// Run here against the translator's monitor, never kwemu's.
 			if *left == 0 {
 				return 0, true
@@ -512,7 +558,7 @@ func (c *CPU) cold(cpu, regs uint64, left *uint64, kwemu func() uint32) (uint32,
 				n = j
 				break
 			}
-			if w := binary.LittleEndian.Uint32(code[4*j:]); c.mayStore(w) || exclusiveWord(w) {
+			if w := binary.LittleEndian.Uint32(code[4*j:]); c.mayStore(w) || c.epochAddr == 0 && exclusiveWord(w) {
 				break
 			}
 		}
@@ -533,11 +579,11 @@ func exclusiveWord(w uint32) bool {
 	return (w&0x3f000000 == 0x08000000 || w&0xfffff0ff == 0xd503305f) && isExclusive(w)
 }
 
-// step runs the instruction at pc outside translated code: an exclusive
-// one in Go (exclusiveGo), any other on kwemu.
+// step runs the instruction at pc outside translated code. On UP the
+// translator owns the exclusive monitor. On SMP kwemu owns it.
 func (c *CPU) step(cpu, regs uint64, left *uint64, kwemu func() uint32) (uint32, bool) {
 	if lin, ok := c.fetchPage(cpu, c.pc); ok && c.pc&3 == 0 {
-		if w := c.le32(lin + c.pc&0xfff); exclusiveWord(w) {
+		if w := c.le32(lin + c.pc&0xfff); c.epochAddr == 0 && exclusiveWord(w) {
 			if *left == 0 {
 				return 0, true
 			}
@@ -757,7 +803,15 @@ func (c *CPU) pageOf(cpu, va uint64, access int) (uint64, walkResult) {
 		if a < physBase || uint64(len(c.mem)) < 8 || a > uint64(len(c.mem))-8 {
 			return 0, walkKwemu
 		}
-		e := c.le64(a)
+		var e uint64
+		if c.epochAddr != 0 {
+			if a&7 != 0 {
+				return 0, walkKwemu
+			}
+			e = atomic.LoadUint64((*uint64)(unsafe.Pointer(&c.mem[a])))
+		} else {
+			e = c.le64(a)
+		}
 		if e&pteV == 0 {
 			return 0, walkFault
 		}
@@ -947,9 +1001,9 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 	n := min((pageSize-off)/4, maxBlock)
 	words := make([]uint32, n)
 	for k := range words {
-		words[k] = c.le32(lin + off + 4*uint64(k))
+		words[k] = c.translationWord(lin + off + 4*uint64(k))
 	}
-	t := translateUpTo(pc, words, func(p uint64) bool {
+	t := translateUpTo(pc, words, c.epochAddr != 0, func(p uint64) bool {
 		id, ok := c.byPC.get(c.blocks, p)
 		return ok && c.blocks[id].n > 0 && c.blocks[id].gen == c.gen
 	})
@@ -964,7 +1018,7 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 	if t.n > 0 {
 		mark := c.nlinks
 		c.linkSlots(&t)
-		if err := verifyAs(pc, t, c.nlinks, false); err != nil {
+		if err := verifyMode(pc, t, c.nlinks, false, c.epochAddr != 0); err != nil {
 			// A fault of the translator: kwemu runs the instruction.
 			c.stats.Refused++
 			c.nlinks = mark
@@ -1021,6 +1075,23 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 // budget's ends there.
 const noMetered = ^uint32(0)
 
+// translationWord ends the native block before an instruction that must
+// execute in kwemu. This covers the exclusive/ordered class, LSE atomics,
+// CLREX, DSB, DMB and ISB. Some are already unsupported by decode.
+func (c *CPU) translationWord(addr uint64) uint32 {
+	w := c.le32(addr)
+	if c.epochAddr == 0 {
+		return w
+	}
+	switch {
+	case w&0x3f000000 == 0x08000000, // exclusives, LDAR/STLR, CAS(P)
+		w&0x3f200c00 == 0x38200000, // LSE read-modify-write
+		w&0xfffff01f == 0xd503301f: // barriers and CLREX
+		return 0 // undefined, so the translator stops before it
+	}
+	return w
+}
+
 // meteredOf returns the metered translation of block b, which lookup
 // just returned (its code page holds what b was translated from), made
 // the first time it is asked for; nil if it cannot be made, where Run
@@ -1040,15 +1111,15 @@ func (c *CPU) meteredOf(b *block) *block {
 	lin, off := uint64(b.page)<<12, b.pc&0xfff
 	words := make([]uint32, b.n)
 	for k := range words {
-		words[k] = c.le32(lin + off + 4*uint64(k))
+		words[k] = c.translationWord(lin + off + 4*uint64(k))
 	}
-	t := translateMetered(b.pc, words)
+	t := translate(b.pc, words, true, c.epochAddr != 0, nil)
 	if t.n != int(b.n) || !c.arena.fits(len(t.words)) || c.nlinks+len(t.links) > maxLinks {
 		return nil
 	}
 	mark := c.nlinks
 	c.linkSlots(&t)
-	if err := verifyAs(b.pc, t, c.nlinks, true); err != nil {
+	if err := verifyMode(b.pc, t, c.nlinks, true, c.epochAddr != 0); err != nil {
 		c.stats.Refused++
 		c.nlinks = mark
 		return nil

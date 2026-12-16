@@ -783,6 +783,7 @@ type form uint8
 
 const (
 	fRet form = iota + 1
+	fBarrier
 	fBr
 	fB
 	fBcond
@@ -848,6 +849,8 @@ func decodeInst(x uint32) (inst, error) {
 	switch {
 	case x == encRET:
 		in.form = fRet
+	case x == encDMBISH:
+		in.form = fBarrier
 	case x&0xfffffc1f == encBR:
 		in.form = fBr
 	case x&0xfc000000 == encB:
@@ -1012,7 +1015,7 @@ func (in inst) fallsThrough() bool {
 // registers is the register fields the instruction uses.
 func (in inst) registers() []reg {
 	switch in.form {
-	case fRet, fB, fBcond:
+	case fRet, fBarrier, fB, fBcond:
 		return nil
 	case fBr:
 		return []reg{in.rn}
@@ -1042,7 +1045,7 @@ func (in inst) registersAllowed() error {
 // written is the register the instruction writes, if any.
 func (in inst) written() (reg, bool) {
 	switch in.form {
-	case fRet, fBr, fB, fBcond, fCbz, fCcmp:
+	case fRet, fBarrier, fBr, fB, fBcond, fCbz, fCcmp:
 		return 0, false
 	case fLdStReg, fLdStImm:
 		if !in.load {

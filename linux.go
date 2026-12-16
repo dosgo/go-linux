@@ -90,6 +90,9 @@ type SystemConfig struct {
 
 // CPUConfig is how the guest's emulated processor runs.
 type CPUConfig struct {
+	// Count is the requested vCPU count. Zero uses one vCPU.
+	// Two vCPUs require the experimental SMP interpreter build.
+	Count int
 	// JIT is how the guest's code is compiled to native code of the
 	// host, if at all. The zero value, NoJIT, interprets it.
 	JIT JIT
@@ -390,6 +393,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	}
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
+		CPUs:               config.CPU.Count,
 		JIT:                config.CPU.JIT == RegionJIT,
 		BasicBlockJIT:      config.CPU.JIT == BasicBlockJIT,
 		RandomizeAddresses: config.System.RandomizeAddresses,

@@ -66,7 +66,14 @@ func verify(pc uint64, t translation, links int) error {
 // Run's accounting of its exits follows the CPU's record, so the
 // translation must be what the record says.
 func verifyAs(pc uint64, t translation, links int, metered bool) error {
+	return verifyMode(pc, t, links, metered, t.shared)
+}
+
+func verifyMode(pc uint64, t translation, links int, metered, shared bool) error {
 	v := &verifier{pc: pc, t: t, words: t.words, links: links}
+	if t.shared != shared {
+		return v.fail(-1, "a translation with the wrong polling mode")
+	}
 	if t.metered != metered {
 		return v.fail(-1, "a translation that is not as metered as it runs")
 	}
@@ -337,6 +344,12 @@ func (v *verifier) prologue() error {
 	if a, ok := v.adrTarget(t, t1); t <= 2 || t+1 >= len(w) || !ok || a != 0 || int(v.stub[t+1]) != stubBudget {
 		return v.fail(1, "the test of the budget does not branch to the budget's exit")
 	}
+	if v.t.shared {
+		at := pollReturnWord - 1
+		if a, ok := v.adrTarget(at-1, t1); len(w) <= pollReturnWord || !ok || a != pollReturnWord || int(v.stub[at]) != stubPoll {
+			return v.fail(at, "a shared block without its entry poll")
+		}
+	}
 	return nil
 }
 
@@ -528,6 +541,11 @@ func (v *verifier) targets(i int, buf []int) ([]int, error) {
 	case w&0xfc000000 == 0x14000000: // B
 		switch int(v.stub[i]) {
 		case -1:
+		case stubPoll:
+			if !v.t.shared || i != pollReturnWord-1 {
+				return nil, v.fail(i, "a shared poll outside the block entry")
+			}
+			return next(buf)
 		case stubFPLoad:
 			// Returns to where x17 points: the ADR right before it.
 			t, ok := v.adrTarget(i-1, t1)
@@ -647,6 +665,14 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 				return nil, v.fail(i, "a step's exit after refunds of as much as its instruction's place")
 			}
 			return nil, nil
+		case stubPoll:
+			x := r.get(uint32(t1))
+			if x.k != kCode || int(x.ver) != pollReturnWord || r.refunded != 0 {
+				return nil, v.fail(i, "a shared poll without the block entry's return address and charge")
+			}
+			r.set(uint32(t0), unknown)
+			r.set(uint32(t2), unknown)
+			return all(r), nil
 		case stubFPLoad:
 			// It returns to x17 (the ADR right before, whose target
 			// targets gave as this word's successor) with the guest's

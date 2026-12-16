@@ -15,7 +15,9 @@ const enodev = -19
 // and one group of hooks per paravirtual device. The console is the
 // only device this host has so far; every other probe answers ENODEV.
 type devices struct {
-	k *Kernel
+	k     *Kernel
+	tasks *tasks
+	jit   *jitHost
 }
 
 // absent reports a call into a device whose probe answered ENODEV: the
@@ -26,7 +28,14 @@ func absent(name string) {
 }
 
 func (d *devices) Wasm_switch_to(m *base.Module, prev, next int64, isNew, prevDead int32) int64 {
-	return d.k.tasks.switchTo(m, prev, next, isNew != 0, prevDead != 0)
+	return d.scheduler().switchTo(m, prev, next, isNew != 0, prevDead != 0)
+}
+
+func (d *devices) scheduler() *tasks {
+	if d.tasks != nil {
+		return d.tasks
+	}
+	return d.k.tasks
 }
 
 // Wasm_dump_stacktrace fills buf with the host's view of the kernel
@@ -45,12 +54,19 @@ func (d *devices) Wasm_driver_console_size(*base.Module) int32 { return 0 }
 // The JIT of the guest CPU compiles hot guest code to wasm at run time,
 // which this host compiles to native code with Config.JIT (jit.go), and
 // otherwise refuses: the guest CPU then stays on its interpreter.
-func (d *devices) Kw_host_jit_caps(*base.Module) int32 { return d.k.jit.caps() }
+func (d *devices) jitHost() *jitHost {
+	if d.jit != nil {
+		return d.jit
+	}
+	return d.k.jit
+}
+
+func (d *devices) Kw_host_jit_caps(*base.Module) int32 { return d.jitHost().caps() }
 func (d *devices) Kw_host_jit_free(m *base.Module, slot int32) {
-	d.k.jit.free(m, slot)
+	d.jitHost().free(m, slot)
 }
 func (d *devices) Kw_host_jit_compile(m *base.Module, ptr, n int64, slot, flags int32) int32 {
-	return d.k.jit.compile(m, ptr, n, slot)
+	return d.jitHost().compile(m, ptr, n, slot)
 }
 
 // Framebuffer.

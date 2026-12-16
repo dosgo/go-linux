@@ -89,12 +89,14 @@ const (
 	miscLinked          // the slots the unlinked stub linked since Go took its notes (state.linked; CPU.drainLinked), linkedRing if more
 	miscHostFPCR        // the host's FPCR and FPSR while translated code runs
 	miscHostFPSR
-	miscFPState  // 1: the guest's FPCR and FPSR are in the host's (stubFPLoad)
-	miscResvAddr // the exclusive monitor (opExclusive): its address, ^0 when closed
-	miscResvSize // and its bytes
-	miscPCReturn // stubPageCache: where to go on (x17 as it was called)
-	miscPCSlot   // and the page cache it fills
-	miscCount    = 32
+	miscFPState       // 1: the guest's FPCR and FPSR are in the host's (stubFPLoad)
+	miscResvAddr      // the exclusive monitor (opExclusive): its address, ^0 when closed
+	miscResvSize      // and its bytes
+	miscPCReturn      // stubPageCache: where to go on (x17 as it was called)
+	miscPCSlot        // and the page cache it fills
+	miscCodeEpochPtr  // host address of kwemu's shared code epoch
+	miscCodeEpochSeen // last code epoch checked by Go
+	miscCount         = 32
 )
 
 const (
@@ -119,6 +121,7 @@ const (
 	exitSyscall = 4 // an SVC retired: the guest pc past it
 	exitMiss    = 5 // a load or store missed the TLB: its access's host address
 	exitLoopIRQ = 6 // the interrupt word is set at a block's loop back: the block's host address
+	exitPoll    = 8 // the shared epoch changed or an IRQ is pending: the block's host address
 	exitStep    = 7 // Go runs an instruction (CPU.step), an exclusive one translated code leaves out: the host address of its site
 )
 

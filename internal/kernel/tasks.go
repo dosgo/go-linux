@@ -10,9 +10,8 @@ import (
 	"github.com/goccy/linuxwasm2go/base"
 )
 
-// tasks runs every kernel task on a stack of its own. The kernel has
-// one CPU and switches tasks only through the wasm_switch_to import, so
-// exactly one of these stacks runs kernel code at any time.
+// tasks runs the kernel stacks owned by one CPU. Its wasm_switch_to
+// import switches between them, running one stack at a time.
 //
 // Each stack is a coroutine (iter.Pull) of one goroutine, run: a task
 // that switches yields to run, naming the task to go on, and run
@@ -130,10 +129,7 @@ func (t *tasks) run(first *stack) {
 		if sw.isNew {
 			// A task that restarts on a fresh stack leaves its old one
 			// behind.
-			if old, ok := t.parked[sw.next]; ok {
-				delete(t.parked, sw.next)
-				old.drop()
-			}
+			t.dropTask(sw.next)
 			s = t.newStack(func() {
 				linuxwasm2go.RetFromFork(sw.m, sw.prev, sw.next)
 				panic("task returned from ret_from_fork")
@@ -148,6 +144,14 @@ func (t *tasks) run(first *stack) {
 			s = next
 		}
 		t.from = sw.prev
+	}
+}
+
+// dropTask handles the old stack of a task that resumed on another CPU.
+func (t *tasks) dropTask(task int64) {
+	if old, ok := t.parked[task]; ok {
+		delete(t.parked, task)
+		old.drop()
 	}
 }
 

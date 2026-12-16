@@ -20,6 +20,8 @@ const pageSize = 65536
 
 // Config describes one kernel instance.
 type Config struct {
+	// CPUs is the requested vCPU count. Zero uses one vCPU.
+	CPUs int
 	// MemoryBytes is the guest RAM size, rounded up to the wasm page
 	// size. The kernel image itself lives in this memory.
 	MemoryBytes uint64
@@ -99,6 +101,8 @@ type Kernel struct {
 	// pendingIRQs are interrupt bits raised by the host and not yet
 	// written into the kernel's word (see raiseIRQ).
 	pendingIRQs atomic.Uint32
+	// irqMu protects publication and teardown of mod against host IRQ senders.
+	irqMu sync.Mutex
 
 	// done is closed once the kernel has exited or was stopped. Every
 	// suspension point of the kernel watches it and unwinds its stack.
@@ -122,15 +126,24 @@ type Kernel struct {
 	// snapshot point; it has room for one.
 	snapshots chan *snapshotRequest
 
-	inputMu sync.Mutex
-	input   []byte
+	consoleMu sync.Mutex
+	inputMu   sync.Mutex
+	input     []byte
 
 	// cpu is the host's side of the guest CPU (kwrun.go).
 	cpu *guestCPU
+	// secondaries are installed by CPU 0 while holding starting.
+	secondaries []*secondaryCPU
 }
 
 // New instantiates the kernel without running it.
 func New(cfg Config) (*Kernel, error) {
+	if cfg.CPUs == 0 {
+		cfg.CPUs = 1
+	}
+	if cfg.CPUs < 1 || cfg.CPUs > maxGuestCPUs {
+		return nil, fmt.Errorf("kernel: this build supports 1 to %d vCPUs, got %d", maxGuestCPUs, cfg.CPUs)
+	}
 	if cfg.MemoryBytes < linuxwasm2go.InitialMemoryBytes {
 		return nil, fmt.Errorf("kernel: MemoryBytes %d is below the kernel image size %d", cfg.MemoryBytes, uint64(linuxwasm2go.InitialMemoryBytes))
 	}
@@ -145,6 +158,9 @@ func New(cfg Config) (*Kernel, error) {
 	}
 	if cfg.Cmdline == "" {
 		cfg.Cmdline = linuxwasm2go.Cmdline
+	}
+	if cfg.CPUs > 1 {
+		cfg.Cmdline += " kw.smp=boot"
 	}
 	if cfg.RandomizeAddresses {
 		// The base initramfs's /init reads kw.aslr from the command line
@@ -183,13 +199,12 @@ func New(cfg Config) (*Kernel, error) {
 	}
 	mod.MaxMem = size
 	if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+		linuxwasm2go.ReleaseMemory(mod)
 		return nil, err
 	}
-	if grow := (size - linuxwasm2go.InitialMemoryBytes) / pageSize; linuxwasm2go.GrowMemory(mod, int32(grow)) < 0 {
-		k.cpu.release()
-		return nil, fmt.Errorf("kernel: cannot give the guest %d bytes of memory", size)
-	}
+	k.irqMu.Lock()
 	k.mod = mod
+	k.irqMu.Unlock()
 	return k, nil
 }
 
@@ -203,7 +218,7 @@ func instantiate(k *Kernel, size uint64) (mod *base.Module, err error) {
 			mod, err = nil, fmt.Errorf("kernel: cannot make the guest's memory: %v", r)
 		}
 	}()
-	return linuxwasm2go.NewWithWASIReserve(k.wasi, env{}, &devices{k: k}, int(size)), nil
+	return instantiateBundle(k, size)
 }
 
 // Run boots the kernel, or resumes the snapshot it was restored from,
@@ -243,15 +258,23 @@ func (k *Kernel) Close() error {
 	// Once: every call returns when the first has given everything
 	// back, and the module is not touched after that.
 	k.release.Do(func() {
-		k.mod.Interrupt()
-		// A Run that is starting has started its first task or seen the
-		// exit before the tasks are waited for.
+		// Serialize shutdown with both the first task and a secondary boot.
 		k.starting.Lock()
-		k.starting.Unlock() //nolint:staticcheck // empty on purpose (SA2001): it waits for a Run that is starting
+		k.mod.Interrupt()
+		k.stopSecondary()
+		k.starting.Unlock()
 		k.tasks.running.Wait()
+		for _, cpu := range k.secondaries {
+			if cpu != nil {
+				cpu.tasks.running.Wait()
+				cpu.jit.release()
+				cpu.cpu.release()
+			}
+		}
 		// Where the guest's memory is address space reserved for its
 		// largest size plus guard pages (Unix), it goes back now rather
 		// than when the garbage collector gets to the instance.
+		k.irqMu.Lock()
 		linuxwasm2go.ReleaseMemory(k.mod)
 		k.jit.release()
 		k.cpu.release()
@@ -259,6 +282,7 @@ func (k *Kernel) Close() error {
 		// frees once the instance is unreachable: a closed kernel that
 		// is kept holds it no longer.
 		k.mod = nil
+		k.irqMu.Unlock()
 	})
 	return nil
 }
@@ -271,7 +295,9 @@ func (k *Kernel) Input(p []byte) {
 	k.inputMu.Lock()
 	k.input = append(k.input, p...)
 	k.inputMu.Unlock()
-	k.wakeIdle()
+	if !k.signalHostIRQs(1 << irqConsole) {
+		k.wakeIdle()
+	}
 }
 
 func (k *Kernel) wakeIdle() {
@@ -325,5 +351,12 @@ func (k *Kernel) monotonicNs() uint64 {
 }
 
 var errTrap = errors.New("kernel: trap")
+
+type secondaryCPU struct {
+	mod   *base.Module
+	tasks *tasks
+	jit   *jitHost
+	cpu   *guestCPU
+}
 
 type env struct{}

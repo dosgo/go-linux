@@ -85,6 +85,15 @@ func (a *asm) andW(d, n reg, imm uint32) {
 // andRegW emits AND Wd, Wn, Wm.
 func (a *asm) andRegW(d, n, m reg) { a.emit(0x0a000000 | uint32(m)<<16 | uint32(n)<<5 | uint32(d)) }
 
+// ldar emits LDAR Wt or Xt, [Xn].
+func (a *asm) ldar(x bool, t, n reg) {
+	w := uint32(0x88dffc00)
+	if x {
+		w |= 1 << 30
+	}
+	a.emit(w | uint32(n)<<5 | uint32(t))
+}
+
 // sturW emits STUR Wt, [Xn, #off].
 func (a *asm) sturW(t, n reg, off int64) { a.emit(ldstUnscaled(2, 0, t, n, off)) }
 

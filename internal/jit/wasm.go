@@ -3,7 +3,7 @@
 //
 // The bytes come from the guest kernel's memory, so they are treated as
 // hostile: Parse accepts only a small subset of wasm, the one kwemu emits
-// for a host without SIMD, shared memory or a function table: one function
+// for a host without SIMD or a function table: one function
 // (x, cpu, irqp, jl i64) -> i64, importing a 64-bit memory and nothing else,
 // with integer locals and integer, memory and structured control
 // instructions. Everything else is refused, and the caller then leaves the
@@ -88,25 +88,26 @@ const (
 	opLocalSet    = 0x21
 	opLocalTee    = 0x22
 
-	opI32Load    = 0x28
-	opI64Load    = 0x29
-	opI32Load8S  = 0x2c
-	opI32Load8U  = 0x2d
-	opI32Load16S = 0x2e
-	opI32Load16U = 0x2f
-	opI64Load8S  = 0x30
-	opI64Load8U  = 0x31
-	opI64Load16S = 0x32
-	opI64Load16U = 0x33
-	opI64Load32S = 0x34
-	opI64Load32U = 0x35
-	opI32Store   = 0x36
-	opI64Store   = 0x37
-	opI32Store8  = 0x3a
-	opI32Store16 = 0x3b
-	opI64Store8  = 0x3c
-	opI64Store16 = 0x3d
-	opI64Store32 = 0x3e
+	opI32Load       = 0x28
+	opI32AtomicLoad = 0xfe // Threads prefix, restricted to i32.atomic.load.
+	opI64Load       = 0x29
+	opI32Load8S     = 0x2c
+	opI32Load8U     = 0x2d
+	opI32Load16S    = 0x2e
+	opI32Load16U    = 0x2f
+	opI64Load8S     = 0x30
+	opI64Load8U     = 0x31
+	opI64Load16S    = 0x32
+	opI64Load16U    = 0x33
+	opI64Load32S    = 0x34
+	opI64Load32U    = 0x35
+	opI32Store      = 0x36
+	opI64Store      = 0x37
+	opI32Store8     = 0x3a
+	opI32Store16    = 0x3b
+	opI64Store8     = 0x3c
+	opI64Store16    = 0x3d
+	opI64Store32    = 0x3e
 
 	opI32Const = 0x41
 	opI64Const = 0x42
@@ -171,23 +172,24 @@ const (
 	opI64Rotl   = 0x89
 	opI64Rotr   = 0x8a
 
-	opI32WrapI64     = 0xa7
-	opI64ExtendI32S  = 0xac
-	opI64ExtendI32U  = 0xad
-	opI32Extend8S    = 0xc0
-	opI32Extend16S   = 0xc1
-	opI64Extend8S    = 0xc2
-	opI64Extend16S   = 0xc3
-	opI64Extend32S   = 0xc4
-	blockTypeEmpty   = 0x40
-	sectionType      = 1
-	sectionImport    = 2
-	sectionFunction  = 3
-	sectionExport    = 7
-	sectionCode      = 10
-	limitsMemory64   = 0x04
-	importKindMemory = 0x02
-	exportKindFunc   = 0x00
+	opI32WrapI64         = 0xa7
+	opI64ExtendI32S      = 0xac
+	opI64ExtendI32U      = 0xad
+	opI32Extend8S        = 0xc0
+	opI32Extend16S       = 0xc1
+	opI64Extend8S        = 0xc2
+	opI64Extend16S       = 0xc3
+	opI64Extend32S       = 0xc4
+	blockTypeEmpty       = 0x40
+	sectionType          = 1
+	sectionImport        = 2
+	sectionFunction      = 3
+	sectionExport        = 7
+	sectionCode          = 10
+	limitsMemory64       = 0x04
+	limitsSharedMemory64 = 0x07
+	importKindMemory     = 0x02
+	exportKindFunc       = 0x00
 )
 
 // Inst is one decoded instruction.
@@ -218,6 +220,7 @@ type Func struct {
 	MinMemoryBytes uint64
 	// source is the module Parse read (the caller's bytes, not a copy).
 	source []byte
+	shared bool
 }
 
 // ErrRefused wraps every reason a module is refused.
@@ -372,7 +375,7 @@ func Parse(module []byte, memoryBytes uint64) (*Func, error) {
 		case sectionType:
 			sigs = parseTypes(s)
 		case sectionImport:
-			f.MinMemoryBytes = parseImports(s)
+			f.MinMemoryBytes, f.shared = parseImports(s, memoryBytes)
 		case sectionFunction:
 			if n := s.u32(); n != 1 {
 				s.fail("%d functions", n)
@@ -462,31 +465,38 @@ func parseTypes(s *reader) []bool {
 	return sigs
 }
 
-// parseImports accepts env.memory, a 64-bit memory without a maximum,
-// not shared, and nothing else. It returns the memory's minimum size.
-func parseImports(s *reader) uint64 {
+// parseImports checks the memory type and reports its minimum and whether it is shared.
+func parseImports(s *reader, memoryBytes uint64) (uint64, bool) {
 	if n := s.u32(); n != 1 {
 		s.fail("%d imports", n)
-		return 0
+		return 0, false
 	}
 	if mod, name := s.name(), s.name(); s.err == nil && (mod != "env" || name != "memory") {
 		s.fail("import %q.%q", mod, name)
-		return 0
+		return 0, false
 	}
 	if k := s.byte(); s.err == nil && k != importKindMemory {
 		s.fail("import of kind %d", k)
-		return 0
+		return 0, false
 	}
-	if fl := s.byte(); s.err == nil && fl != limitsMemory64 {
-		s.fail("memory limits flags %#x", fl)
-		return 0
+	flags := s.byte()
+	if flags != limitsMemory64 && flags != limitsSharedMemory64 {
+		s.fail("memory limits flags %#x", flags)
+		return 0, false
 	}
 	pages := s.uleb(64)
 	if pages > 1<<32 {
 		s.fail("memory of %d pages", pages)
-		return 0
+		return 0, false
 	}
-	return pages << 16
+	shared := flags == limitsSharedMemory64
+	if shared {
+		maximum := s.uleb(64)
+		if maximum < pages || maximum > 1<<32 || memoryBytes > maximum<<16 {
+			s.fail("invalid shared memory maximum %d", maximum)
+		}
+	}
+	return pages << 16, shared
 }
 
 func parseExports(s *reader) {
@@ -585,7 +595,7 @@ func (v *validator) label(d uint64) *control {
 // loads, and the type of the value.
 func memAccess(op byte) (size uint64, load bool, t ValType, ok bool) {
 	switch op {
-	case opI32Load:
+	case opI32Load, opI32AtomicLoad:
 		return 4, true, I32, true
 	case opI64Load:
 		return 8, true, I64, true
@@ -847,6 +857,15 @@ func parseBody(f *Func, code []byte, outer *reader) {
 		case opI64Const:
 			in.Imm = uint64(r.sleb(64))
 			v.push(I64)
+		case opI32AtomicLoad:
+			// The only atomic emitted for polling interrupts is a
+			// naturally aligned i32 load with no static offset.
+			if !f.shared || r.u32() != 0x10 || r.u32() != 2 || r.uleb(64) != 0 {
+				r.fail("unsupported atomic operation")
+				break
+			}
+			v.pop(I64)
+			v.push(I32)
 		default:
 			if size, load, t, ok := memAccess(op); ok {
 				align := r.u32()

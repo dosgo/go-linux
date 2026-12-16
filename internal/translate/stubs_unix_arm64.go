@@ -183,6 +183,26 @@ func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 		a.b(offs[stubExit] - a.pos())
 	}
 
+	// poll: x17 points just past the block's fixed poll call. No
+	// guest instruction has run, so Go can refund the entry charge.
+	offs[stubPoll] = a.pos()
+	a.ldrImm(3, t0, regS, 8*miscIRQ)
+	a.ldar(false, t0, t0)
+	pending := a.pos()
+	a.cbnz(false, t0, 0)
+	a.ldrImm(3, t0, regS, 8*miscCodeEpochPtr)
+	a.ldar(true, t0, t0)
+	a.ldrImm(3, t2, regS, 8*miscCodeEpochSeen)
+	a.eorLSR(t0, t0, t2, 0)
+	changed := a.pos()
+	a.cbnz(true, t0, 0)
+	a.br(t1)
+	a.patch(pending, a.pos())
+	a.patch(changed, a.pos())
+	a.subImm(t1, t1, 4*pollReturnWord)
+	a.movz(t0, exitPoll, 0)
+	a.b(offs[stubExit] - a.pos())
+
 	// budget, loopIRQ
 	offs[stubBudget] = a.pos()
 	a.movz(t0, exitBudget, 0)

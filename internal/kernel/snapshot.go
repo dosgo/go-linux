@@ -99,6 +99,9 @@ type snapshotOutcome struct {
 // file cache, so the snapshot does not hold what the disks hold; the
 // guest reads those files again when it next needs them.
 func (k *Kernel) Snapshot(ctx context.Context) (*Snapshot, error) {
+	if maxGuestCPUs > 1 {
+		return nil, errors.New("kernel: snapshots are unavailable in the experimental SMP build")
+	}
 	req := &snapshotRequest{done: make(chan snapshotOutcome, 1)}
 	// One request waits at a time: the next caller waits here for the
 	// kernel to take it.
@@ -271,6 +274,9 @@ func (s *Snapshot) Validate() error {
 // monotonic clock from the snapshot, reseeds its random number
 // generator, and resets every AF_VSOCK connection the saved kernel had.
 func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
+	if maxGuestCPUs > 1 {
+		return nil, errors.New("kernel: snapshot restore is unavailable in the experimental SMP build")
+	}
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}

@@ -17,11 +17,11 @@ import (
 
 // kw_host_jit_caps bits.
 const (
-	// jitCapAvailable: the host compiles. The other bits stay clear: a
-	// 64-bit memory, not eager, not shared, no function table (kwemu
-	// then hands the ops it would call the interpreter for back
-	// instead), no SIMD.
+	// The compiler uses memory64. SMP advertises shared memory so
+	// kwemu polls interrupts with an atomic load. No SIMD or table
+	// import is advertised.
 	jitCapAvailable = 1
+	jitCapShared    = 1 << 3
 )
 
 // jitSlots is the size of kwemu's slot pool: the last entries of the
@@ -54,12 +54,10 @@ type JITStats struct {
 	CompileTime time.Duration
 }
 
-// jitHost is the host side of kwemu's JIT for one kernel.
+// jitHost owns the JIT frame, statistics and function slots of one vCPU.
 type jitHost struct {
 	k *Kernel
-	// frame is the memory compiled code runs with. The kernel has one
-	// CPU and compiled code calls nothing, so at most one call runs at
-	// a time and they share it.
+	// Calls on this CPU use the same frame and never run concurrently.
 	frame *jit.Frame
 	// slots holds the slots that have a compiled function, with what
 	// the slot held before the first compile into it.
@@ -84,6 +82,9 @@ func newJITHost(k *Kernel) *jitHost {
 func (h *jitHost) caps() int32 {
 	if !h.stats.Enabled {
 		return 0
+	}
+	if maxGuestCPUs > 1 {
+		return jitCapAvailable | jitCapShared
 	}
 	return jitCapAvailable
 }
@@ -211,8 +212,21 @@ func (h *jitHost) release() {
 	}
 }
 
-// JITStats reports what the JIT host has done. Call it after Close, or
-// from the kernel's own goroutines.
+// JITStats reports all vCPUs' counters after Close.
 func (k *Kernel) JITStats() JITStats {
-	return k.jit.stats
+	stats := k.jit.stats
+	for _, cpu := range k.secondaries {
+		if cpu == nil {
+			continue
+		}
+		s := cpu.jit.stats
+		stats.Compiled += s.Compiled
+		stats.Live += s.Live
+		stats.Freed += s.Freed
+		stats.Refused += s.Refused
+		stats.WasmBytes += s.WasmBytes
+		stats.CodeBytes += s.CodeBytes
+		stats.CompileTime += s.CompileTime
+	}
+	return stats
 }

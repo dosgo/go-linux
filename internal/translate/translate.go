@@ -35,6 +35,11 @@ import (
 
 const maxBlock = 64
 
+// A shared block charges its budget at words 0–1, then calls the poll
+// stub with its return address in x17. The stub uses that fixed offset
+// to recover the block's start when the poll stops execution.
+const pollReturnWord = 4
+
 const pageSize = 4096
 
 // Runtime stubs a block branches to.
@@ -47,6 +52,7 @@ const (
 	stubFPLoad          // x17 = return address: the guest's FPCR and FPSR into the host's
 	stubStep            // x17 = a site of an instruction for Go to run: exitStep
 	stubUnlinked        // x17 = a link slot: dispatch to its pc and link it
+	stubPoll            // x17 = return address: poll shared code epoch and IRQ
 	// stubPageCache: the first of 12 (stubPageCacheOf), x16 = an access's
 	// address, x17 = its site, where it goes on with x17 its page, x27
 	// = its page cache: the TLB check, and the cache filled.
@@ -74,6 +80,7 @@ type builder struct {
 	metered bool
 	// starts holds the word index of each instruction's code.
 	starts []int
+	shared bool // shared blocks poll at every entry, including linked entries
 }
 
 type coldCode struct {
@@ -90,6 +97,7 @@ type translation struct {
 	links []linkRef
 	// metered: charged an instruction at a time (translateMetered).
 	metered bool
+	shared  bool
 }
 
 // linkRef is an exit to a pc other than the block's own start (that is
@@ -117,14 +125,14 @@ type linkRef struct {
 // translateBlock translates the guest instructions insns, which start
 // at pc and stay in one page.
 func translateBlock(pc uint64, insns []uint32) translation {
-	return translate(pc, insns, false, nil)
+	return translate(pc, insns, false, false, nil)
 }
 
 // translateUpTo is translateBlock that also ends the block before an
 // instruction at whose pc a block starts already (start), and links to
 // it: superblocks share their tails rather than copy them.
-func translateUpTo(pc uint64, insns []uint32, start func(pc uint64) bool) translation {
-	return translate(pc, insns, false, start)
+func translateUpTo(pc uint64, insns []uint32, shared bool, start func(pc uint64) bool) translation {
+	return translate(pc, insns, false, shared, start)
 }
 
 // translateMetered translates the block at pc as translateBlock does,
@@ -135,10 +143,10 @@ func translateUpTo(pc uint64, insns []uint32, start func(pc uint64) bool) transl
 // budget (KW_EV_BUDGET at exactly 0) where kwemu would otherwise run
 // the rest.
 func translateMetered(pc uint64, insns []uint32) translation {
-	return translate(pc, insns, true, nil)
+	return translate(pc, insns, true, false, nil)
 }
 
-func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bool) translation {
+func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc uint64) bool) translation {
 	var ds []insn
 	for _, w := range insns {
 		if len(ds) > 0 && start != nil && start(pc+4*uint64(len(ds))) {
@@ -156,8 +164,12 @@ func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bo
 	if len(ds) == 0 {
 		return translation{}
 	}
-	b := &builder{pc: pc, n: len(ds), metered: metered}
+	b := &builder{pc: pc, n: len(ds), metered: metered, shared: shared}
 	b.prologue()
+	if shared {
+		b.a.adr(t1, 2)
+		b.toStub(stubPoll)
+	}
 	for _, i := range ds {
 		if fpEnvWord(i.word) {
 			b.fpLoad()
@@ -185,7 +197,7 @@ func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bo
 		b.a.patch(c.branch, b.a.pos())
 		c.emit(b)
 	}
-	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered}
+	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered, shared: shared}
 }
 
 func endsBlock(o op) bool {
@@ -222,7 +234,7 @@ func (b *builder) jumpTo(pc uint64) {
 		b.loopBack()
 		return
 	}
-	if pc < b.pc || pc>>12 != b.pc>>12 {
+	if !b.shared && (pc < b.pc || pc>>12 != b.pc>>12) {
 		// A cycle of linked blocks has a branch back or to another page:
 		// there it sees the interrupt word, as dispatch would.
 		b.a.ldrImm(3, t0, regS, 8*miscIRQ)
@@ -281,6 +293,10 @@ func (b *builder) sideExit(taken uint64) {
 // loopBack branches to the block's start, or exits through stubLoopIRQ
 // if the interrupt word is set.
 func (b *builder) loopBack() {
+	if b.shared {
+		b.a.b(-b.a.pos()) // the block's entry polls
+		return
+	}
 	b.a.ldrImm(3, t0, regS, 8*miscIRQ)
 	b.a.ldrImm(2, t0, t0, 0)
 	b.a.cbnz(false, t0, 2)

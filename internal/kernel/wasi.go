@@ -133,7 +133,7 @@ func (w *wasi) Clock_time_get(m *base.Module, id int32, _ int64, out int32) int3
 	if id != clockRealtime {
 		// The kernel reads the monotonic clock right before it looks
 		// at its interrupt word.
-		w.k.deliverIRQs()
+		w.k.deliverIRQs(m)
 	}
 	return errnoSuccess
 }
@@ -168,7 +168,9 @@ func (w *wasi) Fd_write(m *base.Module, fd, iovs, n, nwritten int32) int32 {
 		if fd == fdStdout {
 			// The console writer's own failure is not the guest's: the
 			// kernel has no use for an errno on its console.
+			w.k.consoleMu.Lock()
 			w.k.cfg.Console.Write(buf) //nolint:errcheck // see above
+			w.k.consoleMu.Unlock()
 		} else {
 			w.panicText = append(w.panicText, buf...)
 			if over := len(w.panicText) - panicTextLimit; over > 0 {
@@ -409,29 +411,31 @@ func (w *wasi) Poll_oneoff(m *base.Module, in, out, nsubs, nevents int32) int32 
 			earliest, bounded = wait, true
 		}
 	}
-	if bounded {
-		timer := time.NewTimer(earliest)
-		defer timer.Stop()
-		timeout = timer.C
+	if !w.k.waitOnIRQWord(m, earliest, bounded) {
+		if bounded {
+			timer := time.NewTimer(earliest)
+			defer timer.Stop()
+			timeout = timer.C
+		}
+		select {
+		case <-timeout:
+		case <-w.k.wake:
+		case <-w.k.done:
+			panic(stackDropped{})
+		}
 	}
-	select {
-	case <-timeout:
-	case <-w.k.wake:
-	case <-w.k.done:
-		panic(stackDropped{})
-	}
-	w.k.deliverIRQs()
+	w.k.deliverIRQs(m)
 	writeEvents(mem, out, nevents, w.ready(subs))
 	return errnoSuccess
 }
 
 // Sched_yield lets the host run while guest user code is busy.
-func (w *wasi) Sched_yield(_ *base.Module) int32 {
+func (w *wasi) Sched_yield(m *base.Module) int32 {
 	if w.k.exited() {
 		panic(stackDropped{})
 	}
 	runtime.Gosched()
-	w.k.deliverIRQs()
+	w.k.deliverIRQs(m)
 	return errnoSuccess
 }
 
