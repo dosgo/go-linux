@@ -922,11 +922,20 @@ func (c *CPU) address(i insn) (uint64, uint64) {
 	if i.pair {
 		total *= 2
 	}
+	if i.vstruct {
+		total = uint64(i.vtotal)
+	}
 	x := func(g uint32) uint64 {
 		if g == 31 {
 			return 0
 		}
 		return c.st.regs[g]
+	}
+	if i.vstruct {
+		// Structure loads and stores: the address is always Xn (the
+		// post-index writeback happens after the access, in the code
+		// the TLB fill lets run).
+		return c.st.regs[i.rn], total
 	}
 	switch i.mode {
 	case modeLiteral:
