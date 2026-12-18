@@ -18,7 +18,6 @@ import (
 	"github.com/goccy/go-linux/internal/netrule"
 	"github.com/goccy/go-linux/internal/netstack"
 	"github.com/goccy/go-linux/internal/session"
-	"github.com/goccy/go-linux/internal/translate"
 	"github.com/goccy/go-linux/internal/vsock"
 	"github.com/goccy/go-linux/net"
 )
@@ -662,14 +661,3 @@ func (i *ImageFile) Size() int64 { return i.size }
 
 // Close closes the image file.
 func (i *ImageFile) Close() error { return i.file.Close() }
-
-// BBStatsText reports the BasicBlockJIT translator's per-vCPU counters as
-// text; diagnostic output for tuning the translator.
-func (vm *Machine) BBStatsText() string { return vm.kernel.BBStatsText() }
-
-// SetBasicBlockSIMDMask selects which AdvSIMD data-processing families the
-// BasicBlockJIT translates (the rest go to kwemu); diagnostics only.
-func SetBasicBlockSIMDMask(mask uint32) { translate.SetSIMDMask(mask) }
-
-// BasicBlockSIMDMask reports the AdvSIMD mask SetBasicBlockSIMDMask set.
-func BasicBlockSIMDMask() uint32 { return translate.SIMDMaskValue() }

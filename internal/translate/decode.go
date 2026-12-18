@@ -584,9 +584,6 @@ func decodeLoadStore(i *insn) {
 	w := i.word
 	switch {
 	case w&0xbe000000 == 0x0c000000: // AdvSIMD structure loads and stores
-		if simdMask&simdStruct == 0 {
-			return
-		}
 		decodeSIMDStruct(i)
 	case w&0x3f000000 == 0x08000000: // load/store exclusive, ordered
 		// LDXR, LDAXR, STXR, STLXR (o2 = 0, o1 = 0) and LDXP, LDAXP,

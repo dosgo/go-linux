@@ -107,50 +107,6 @@ type CPU struct {
 	pc, nzcv uint64
 
 	stats Stats
-
-	// hotSamples counts the guest pcs translated code last entered, for
-	// diagnostics (CPU.HotSamples); not part of Stats because it is only
-	// read through HotSamples.
-	hotSamples [16]struct {
-		pc uint64
-		n  uint64
-	}
-}
-
-// noteHot counts pc in the small sample table (Misra-Gries: once full, a pc
-// not in the table decrements every count, so frequent pcs stay on top).
-func (c *CPU) noteHot(pc uint64) {
-	for i := range c.hotSamples {
-		if c.hotSamples[i].n != 0 && c.hotSamples[i].pc == pc {
-			c.hotSamples[i].n++
-			return
-		}
-	}
-	for i := range c.hotSamples {
-		if c.hotSamples[i].n == 0 {
-			c.hotSamples[i].pc, c.hotSamples[i].n = pc, 1
-			return
-		}
-	}
-	for i := range c.hotSamples {
-		c.hotSamples[i].n--
-		if c.hotSamples[i].n == 0 {
-			c.hotSamples[i].pc, c.hotSamples[i].n = pc, 1
-			return
-		}
-	}
-}
-
-// HotSamples reports the guest pcs the CPU entered most often, as
-// "pc:count" pairs separated by spaces.
-func (c *CPU) HotSamples() string {
-	out := ""
-	for _, h := range c.hotSamples {
-		if h.n != 0 {
-			out += fmt.Sprintf("0x%x:%d ", h.pc, h.n)
-		}
-	}
-	return out
 }
 
 // Stats counts what the CPU did.
@@ -508,7 +464,6 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 			}
 			c.checkCodeEpoch()
 		}
-		c.noteHot(c.pc)
 		b := c.lookup(cpu, c.pc)
 		if b == nil || b.n == 0 {
 			ev, ok := c.cold(cpu, regs, &left, kwemu)
