@@ -728,6 +728,14 @@ func (b *builder) simdStructAccess(i insn) {
 	eb := int64(1) << i.velem
 	regBytes := i.vtotal / int64(i.vregs)
 	switch {
+	case i.vmulti && i.vinter == 0:
+		// LD1/ST1 (multiple), 1..4 registers: the registers' whole bytes
+		// one after the other (Q=0: 8 bytes each, Q=1: 16), no lane.
+		sz := int(regBytes)
+		for r := uint32(0); r < uint32(i.vregs); r++ {
+			b.simdWhole(int64(r)*regBytes, sz, (i.rt+r)&31, i.load)
+		}
+		return
 	case i.velem == 4:
 		for r := uint32(0); r < uint32(i.vregs); r++ {
 			b.simdWhole(16*int64(r), 16, (i.rt+r)&31, i.load)

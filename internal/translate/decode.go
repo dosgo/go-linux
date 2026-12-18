@@ -63,6 +63,7 @@ type insn struct {
 	vpostReg bool
 	vregs    uint8 // vstruct: registers the instruction names (1..4)
 	vinter   uint8 // vstruct: 0 LD1..LD4 / ST1..ST4 and LD1R..LD4R: lanes; 1: LD1/2/3/4 (multiple)
+	vmulti   bool  // vstruct: the multiple-structures form: vregs whole registers
 	velem    uint8 // vstruct: log2 of the element bytes (0..4: 1..16)
 	// vrep: LD1R..LD4R: the element read is replicated to the register
 	vrep bool

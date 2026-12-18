@@ -65,6 +65,20 @@ func TestEncodings(t *testing.T) {
 	a.andImm(27, 27, ^uint64(0xfff)|0x807) // and x27, x27, #0xfffffffffffff807
 	a.orrImm(24, 16, 0xc00)                // orr x24, x16, #0xc00
 	a.andImm(27, 16, ^uint64(0xfff))       // and x27, x16, #0xfffffffffffff000
+	a.ldrVReg(true, 1, 17, 27)             // ldr q1, [x17, x27]
+	a.strVReg(true, 1, 17, 27)             // str q1, [x17, x27]
+	a.ldrVReg(false, 1, 17, 27)            // ldr d1, [x17, x27]
+	a.strVReg(false, 1, 17, 27)            // str d1, [x17, x27]
+	a.ldrReg(0, 16, 17, 27)                // ldrb w16, [x17, x27]
+	a.strReg(0, 16, 17, 27)                // strb w16, [x17, x27]
+	a.ldrReg(2, 16, 17, 27)                // ldr w16, [x17, x27]
+	a.strReg(2, 16, 17, 27)                // str w16, [x17, x27]
+	a.ldrReg(3, 16, 17, 27)                // ldr x16, [x17, x27]
+	a.strReg(3, 16, 17, 27)                // str x16, [x17, x27]
+	a.dupD(1)                              // dup d1, v1.d[0]
+	a.dupGeneral(true, 1, 0, 16)           // dup v1.16b, w16
+	a.insElem(1, 0, 16, 3)                 // mov v1.b[3], w16
+	a.umovElem(0, 16, 1, 3)                // umov w16, v1.b[3]
 	want := []uint32{
 		0x913ffc41, 0x914007f9, 0xd1080330, 0xd100207f, 0x8b111730, 0xca513318, 0xaa1e03e5,
 		0xd34c5611, 0xd2a24691, 0xf2d7ddf1, 0x39401c83, 0x79401c83, 0xb9401c83, 0xf97ffc83,
@@ -73,6 +87,8 @@ func TestEncodings(t *testing.T) {
 		0x35fffff0, 0xb7f800ba, 0x362fffc3, 0xd61f0200, 0xd65f03c0, 0xd53b4210, 0xd51b4210,
 		0xd2770231, 0xd2400041, 0xad480600, 0xad177e1e, 0x91403330, 0xa9037e3f,
 		0x10000011, 0x100000fb, 0x10fffed1, 0x92504630, 0x92402e18, 0xb3402e11, 0x120a1078, 0xa1b0078, 0xb81ec238, 0xb85f0225, 0x92400218, 0x92400a18, 0x92400e18, 0x92800011, 0x92402e18, 0x9275df7b, 0xb2760618, 0x9274ce1b,
+		0x3cfb6a21, 0x3cbb6a21, 0xfc7b6a21, 0xfc3b6a21, 0x387b6a30, 0x383b6a30, 0xb87b6a30, 0xb83b6a30, 0xf87b6a30, 0xf83b6a30,
+		0x5e080421, 0x4e010e01, 0x4e071e01, 0x0e073c30,
 	}
 	if len(a.w) != len(want) {
 		t.Fatalf("%d words, want %d", len(a.w), len(want))

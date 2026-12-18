@@ -854,26 +854,27 @@ func decodeSIMDStruct(i *insn) {
 		case 0b0000: // LD4/ST4
 			nregs, inter = 4, 1
 		case 0b0010: // 4 registers, LD1/ST1
-			nregs, inter = 4, 1
+			nregs, inter = 4, 0
 		case 0b0100: // LD3/ST3
 			nregs, inter = 3, 1
 		case 0b0110: // 3 registers, LD1/ST1
-			nregs, inter = 3, 1
+			nregs, inter = 3, 0
 		case 0b0111: // 1 register, LD1/ST1
 			nregs, inter = 1, 0
 		case 0b1000: // LD2/ST2
 			nregs, inter = 2, 1
 		case 0b1010: // 2 registers, LD1/ST1
-			nregs, inter = 2, 1
+			nregs, inter = 2, 0
 		default:
 			return
 		}
-		// LD1-4 / ST1-4 with 64-bit elements and Q=0: one element per register
-		if size == 3 && !q && nregs > 1 && inter == 1 {
+		// LD2-4 / ST2-4 .1d: unallocated (interleaved, 64-bit elements, Q=0)
+		if size == 3 && !q && inter == 1 {
 			return
 		}
 		total *= int64(nregs)
 		i.vregs, i.vinter, i.velem = nregs, inter, uint8(size)
+		i.vmulti = true
 	} else {
 		// single structure: LD1..LD4 / ST1..ST4 one lane, LD1R..LD4R
 		if !post && bits(w, 20, 16) != 0 {

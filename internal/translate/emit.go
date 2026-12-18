@@ -252,20 +252,20 @@ func (a *asm) strReg(size uint32, t, n, m reg) {
 }
 
 // ldrVReg emits LDR Dt (q false) or Qt (q true), [Xn, Xm] (register
-// offset, no extend, scale 0).
+// offset, no extend, scale 0): Qt is size 00 opc 11, Dt size 11 opc 01.
 func (a *asm) ldrVReg(q bool, t, n, m reg) {
-	w := uint32(0x3c606800)
-	if q {
-		w |= 1 << 30
+	w := uint32(0x3ce06800) // Qt
+	if !q {
+		w = 0xfc606800 // Dt
 	}
 	a.emit(w | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
 }
 
 // strVReg emits STR Dt (q false) or Qt (q true), [Xn, Xm].
 func (a *asm) strVReg(q bool, t, n, m reg) {
-	w := uint32(0x3c206800)
-	if q {
-		w |= 1 << 30
+	w := uint32(0x3ca06800) // Qt
+	if !q {
+		w = 0xfc206800 // Dt
 	}
 	a.emit(w | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
 }
