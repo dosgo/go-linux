@@ -98,6 +98,10 @@ type translation struct {
 	// metered: charged an instruction at a time (translateMetered).
 	metered bool
 	shared  bool
+	// fpEnv: the block has an instruction that depends on FPCR or sets FPSR
+	// and loads the guest's FP state (stubFPLoad); verify requires the
+	// ones that do to run with it.
+	fpEnv bool
 }
 
 // linkRef is an exit to a pc other than the block's own start (that is
@@ -170,9 +174,11 @@ func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc ui
 		b.a.adr(t1, 2)
 		b.toStub(stubPoll)
 	}
+	fpEnv := false
 	for _, i := range ds {
 		if fpEnvWord(i.word) {
 			b.fpLoad()
+			fpEnv = true
 			break
 		}
 	}
@@ -197,7 +203,7 @@ func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc ui
 		b.a.patch(c.branch, b.a.pos())
 		c.emit(b)
 	}
-	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered, shared: shared}
+	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered, shared: shared, fpEnv: fpEnv}
 }
 
 func endsBlock(o op) bool {
@@ -454,7 +460,11 @@ func (b *builder) insn(i insn) bool {
 			}
 		}
 	case opLoadStore:
-		b.loadStore(i)
+		if i.vstruct {
+			b.simdStruct(i)
+		} else {
+			b.loadStore(i)
+		}
 	case opDCZVA:
 		b.dcZVA(i)
 	case opExclusive:
@@ -568,6 +578,12 @@ func (b *builder) copyInsn(i insn) {
 			b.a.stur(sc[g], regS, slot(g))
 		}
 	}
+	if i.zeroUpper {
+		// The scalar instruction left the upper 64 bits alone or with
+		// what a vector operation would keep: kwemu's scalar result has
+		// them zero (setVd). Vd = Vd's low half.
+		b.a.dupD(w & 31)
+	}
 }
 
 // loadStore emits a general-register load or store: the address, the
@@ -641,6 +657,215 @@ func (b *builder) loadStore(i insn) {
 		b.addConst(t0, t0, i.imm)
 		b.setReg(i.rn, t0)
 	}
+}
+
+// simdStruct emits an AdvSIMD structure load or store (LD1..LD4, ST1..ST4,
+// LD1R..LD4R): the address, the TLB check of the vtotal bytes the
+// instruction moves, the accesses through the host address, and the
+// post-index writeback.
+//
+// The registers are vregs (1..4) registers of Q=1: 16 bytes each, Q=0:
+// 8 bytes each, at Vt, V(t+1), ... (wrapping V31 -> V0). In memory (the
+// Arm ARM's LD1..ST4 pseudocode):
+//
+//	LD1/ST1 multiple (vinter = 0): each register's lanes one after the
+//	other: Vt's lanes, then V(t+1)'s, ...
+//	LD2..LD4 / ST2..ST4 (vinter = 1): the structures interleaved:
+//	element e of Vt, V(t+1), ..., then element e+1 of each.
+//	Single-lane LD1..LD4 / ST1..ST4 (vinter = 0, vrep = 0, velem < 3 or
+//	one element per register): one velem-size element per register, at
+//	the registers' lane vlane; the elements are one after the other in
+//	memory. LD1R..LD4R (vrep): one element per register, replicated to
+//	every lane of the register.
+//
+// The emitted sequence:
+//
+//	t0 = Xn; tlbCheck of vtotal bytes (t0 kept, t1 = the host page)
+//	t2 = t0 & 0xfff (the first byte's offset in its page)
+//	accesses at [t1, t3]: "t3 = t2 + off" (ADD t3, t2, #off) then the
+//	access, the offsets ascending
+//	post-index: Xn = Xn + vtotal (or + Xm)
+//
+// Whole registers are LDR/STR D/Q at [t1, t3]: the velem = 4 form is a
+// 16-byte register (Q), velem = 3 a 64-bit element or D register. The
+// smaller elements go through the scratch general register t0 (free
+// here) with the SIMD move instructions below.
+func (b *builder) simdStruct(i insn) {
+	base := b.load(i.rn, t3)
+	b.addConst(t0, base, 0)
+	b.tlbCheck(!i.load, i.vtotal)
+	b.a.pageOffset(t2, t0)
+	b.simdStructAccess(i)
+	if i.mode == modePost {
+		base := b.load(i.rn, t3)
+		if i.vpostReg {
+			idx := zr
+			if i.rm != 31 {
+				idx = b.load(i.rm, t1)
+			}
+			b.a.addReg(t0, base, idx, 0)
+			b.setReg(i.rn, t0)
+		} else {
+			b.addConst(t0, base, i.imm)
+			b.setReg(i.rn, t0)
+		}
+	}
+}
+
+// simdStructAccess emits the accesses of the structure at [t1, t2 + off],
+// the offsets ascending. A register is 8 (Q=0) or 16 (Q=1) bytes,
+// vregs of them.
+//
+// The cases, from the instruction's fields:
+//
+//	velem = 4 (16-byte elements): the registers' 16 bytes are contiguous
+//	    (LD1/ST1 multiple Q=1, LD1R..LD4R with 16-byte elements).
+//	vinter = 1 (LD2..LD4 / ST2..ST4): element e of each register, in order.
+//	vrep (LD1R..LD4R): one element per register, replicated.
+//	otherwise: LD1..LD4 / ST1..ST4 one lane (Q=0: the lane of a D
+//	    register, lane 0; Q=1: lane vlane), and LD1 {v.1d}/{v.2d}.
+func (b *builder) simdStructAccess(i insn) {
+	eb := int64(1) << i.velem
+	regBytes := i.vtotal / int64(i.vregs)
+	switch {
+	case i.velem == 4:
+		for r := uint32(0); r < uint32(i.vregs); r++ {
+			b.simdWhole(16*int64(r), 16, (i.rt+r)&31, i.load)
+		}
+	case i.vinter == 1:
+		off := int64(0)
+		lanes := regBytes / eb
+		for e := int64(0); e < lanes; e++ {
+			for r := uint32(0); r < uint32(i.vregs); r++ {
+				v := (i.rt + r) & 31
+				if eb == 8 && regBytes == 8 && e == 0 {
+					// LD2 {v0.1d,...}: the whole D register
+					b.simdWhole(off, 8, v, i.load)
+				} else {
+					b.simdLane(off, i.velem, v, e, i.load)
+				}
+				off += eb
+			}
+		}
+	case i.vrep:
+		for r := uint32(0); r < uint32(i.vregs); r++ {
+			b.simdRep(eb*int64(r), i.velem, (i.rt+r)&31, i.load)
+		}
+	default: // single-lane LD1..LD4 / ST1..ST4, LD1/ST1 multiple with D
+		if i.vregs == 1 && i.velem == 3 && !i.vrep {
+			// LD1/ST1 {v0.1d} (8 bytes) or {v0.2d} (16 bytes)
+			b.simdWhole(0, int(i.vtotal), i.rt&31, i.load)
+			return
+		}
+		for r := uint32(0); r < uint32(i.vregs); r++ {
+			v := (i.rt + r) & 31
+			b.simdLane(eb*int64(r), i.velem, v, int64(i.vlane), i.load)
+		}
+	}
+}
+
+// t3 = t2 + off, then an access.
+func (b *builder) at3(off int64) {
+	if off == 0 {
+		b.a.movReg(t3, t2)
+	} else {
+		b.a.addImm(t3, t2, uint64(off))
+	}
+}
+
+// simdWhole emits a whole register's access: 8 bytes (D) or 16 (Q).
+func (b *builder) simdWhole(off int64, size int, v uint32, load bool) {
+	b.at3(off)
+	v &= 31
+	q := size == 16
+	if load {
+		b.a.ldrVReg(q, reg(v), t1, t3)
+	} else {
+		b.a.strVReg(q, reg(v), t1, t3)
+	}
+}
+
+// simdLane emits the access of the element at lane (or the D register,
+// when the element is 8 bytes and the lane is the whole register: a D
+// register's lane 0) at [t1, t2 + off].
+func (b *builder) simdLane(off int64, velem uint8, v uint32, lane int64, load bool) {
+	v &= 31
+	if velem == 4 {
+		b.simdWhole(off, 16, v, load)
+		return
+	}
+	b.at3(off)
+	switch velem {
+	case 3: // 8-byte element: D lane (lane 0 or 1 of a Q register)
+		if lane == 0 {
+			if load {
+				b.a.ldrVReg(false, reg(v), t1, t3)
+			} else {
+				b.a.strVReg(false, reg(v), t1, t3)
+			}
+			return
+		}
+		if load {
+			b.a.ldrReg(3, t0, t1, t3)
+			b.a.insElem(v, 3, t0, lane)
+		} else {
+			b.a.umovElem(3, t0, v, lane)
+			b.a.strReg(3, t0, t1, t3)
+		}
+	case 2: // 32-bit element
+		if load {
+			b.a.ldrReg(2, t0, t1, t3)
+			b.a.insElem(v, 2, t0, lane)
+		} else {
+			b.a.umovElem(2, t0, v, lane)
+			b.a.strReg(2, t0, t1, t3)
+		}
+	case 1: // 16-bit
+		if load {
+			b.a.ldrReg(1, t0, t1, t3)
+			b.a.insElem(v, 1, t0, lane)
+		} else {
+			b.a.umovElem(1, t0, v, lane)
+			b.a.strReg(1, t0, t1, t3)
+		}
+	case 0: // 8-bit
+		if load {
+			b.a.ldrReg(0, t0, t1, t3)
+			b.a.insElem(v, 0, t0, lane)
+		} else {
+			b.a.umovElem(0, t0, v, lane)
+			b.a.strReg(0, t0, t1, t3)
+		}
+	}
+}
+
+// simdRep emits the LD1R..LD4R access: one element of 1<<velem bytes read
+// and replicated to every lane of v (or, storing, the low element of v).
+func (b *builder) simdRep(off int64, velem uint8, v uint32, load bool) {
+	b.at3(off)
+	v &= 31
+	if velem == 4 { // 16-byte elements: the whole register
+		if load {
+			b.a.ldrVReg(true, reg(v), t1, t3)
+		} else {
+			b.a.strVReg(true, reg(v), t1, t3)
+		}
+		return
+	}
+	if load {
+		b.a.ldrReg(uint32(velem), t0, t1, t3)
+		if velem == 3 {
+			// 64-bit element into a D register (Q = 0): DUP Vd.2D, then
+			// the upper half zeroed, as kwemu's setVec(Q=0) leaves it.
+			b.a.dupGeneral(true, v, 3, t0)
+			b.a.dupD(v)
+			return
+		}
+		b.a.dupGeneral(true, v, uint32(velem), t0)
+		return
+	}
+	b.a.umovElem(uint32(velem), t0, v, 0)
+	b.a.strReg(uint32(velem), t0, t1, t3)
 }
 
 // tlbCheck emits the TLB check of an access of total bytes at t0 (a

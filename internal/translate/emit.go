@@ -228,6 +228,82 @@ func ldstPairQ(l, t1, t2 uint32, n reg, off int64) uint32 {
 	return 0xad000000 | l<<22 | (uint32(off/16)&0x7f)<<15 | t2<<10 | uint32(n)<<5 | t1
 }
 
+// dupD emits DUP Dd, Vn.D[0] (0 Q=1 01110000 0 01 00000 000011 Rn Rd): the
+// low 64 bits of Vd, the upper 64 zero, as kwemu's scalar results have.
+func (a *asm) dupD(d uint32) { a.emit(0x5e080400 | (d&31)<<5 | (d & 31)) }
+
+// ldrReg emits LDR (register offset, no extend, scale 0) of 1<<size bytes
+// zero-extended into Xt: LDRB/H/W/X Xt, [Xn, Xm] (size 0..3).
+func (a *asm) ldrReg(size uint32, t, n, m reg) {
+	if size > 3 {
+		panic("translate: ldrReg size")
+	}
+	// size 111 0 00 001 Rm option=011 S=0 10 Rn Rt
+	a.emit(0x38606800 | size<<30 | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
+}
+
+// strReg emits STR (register offset, no extend) of 1<<size bytes: STRB/H/W/X
+// Xt, [Xn, Xm].
+func (a *asm) strReg(size uint32, t, n, m reg) {
+	if size > 3 {
+		panic("translate: strReg size")
+	}
+	a.emit(0x38206800 | size<<30 | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
+}
+
+// ldrVReg emits LDR Dt (q false) or Qt (q true), [Xn, Xm] (register
+// offset, no extend, scale 0).
+func (a *asm) ldrVReg(q bool, t, n, m reg) {
+	w := uint32(0x3c606800)
+	if q {
+		w |= 1 << 30
+	}
+	a.emit(w | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
+}
+
+// strVReg emits STR Dt (q false) or Qt (q true), [Xn, Xm].
+func (a *asm) strVReg(q bool, t, n, m reg) {
+	w := uint32(0x3c206800)
+	if q {
+		w |= 1 << 30
+	}
+	a.emit(w | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
+}
+
+// imm5Of is the imm5 field of the SIMD copy instructions for a lane index
+// of an element of size (log2 bytes): imm5 = lane << (size+1) | 1 << size.
+func imm5Of(size uint32, lane int64) uint32 {
+	return uint32(lane)<<(size+1) | 1<<size
+}
+
+// insElem emits INS Vd.T[lane], Xn (general): 0 Q=1 01110000 imm5 0000
+// 0 111 Rn Rd: imm5 is the destination element (the lane), imm4 = 0.
+func (a *asm) insElem(d uint32, size uint32, x reg, lane int64) {
+	// imm4 = 0 (the general register form); x is the host register
+	// holding the value (t0).
+	a.emit(0x4e001c00 | imm5Of(size, lane)<<16 | uint32(x)<<5 | d&31)
+}
+
+// umovElem emits UMOV Wt/Xt, Vn.T[lane]: 0 Q size 01110000 imm5 001111
+// Rn Rd (Q=1 for 64-bit elements: Xt; 0 for 8..32-bit: Wt).
+func (a *asm) umovElem(size uint32, xt reg, vn uint32, lane int64) {
+	w := uint32(0x0e003c00) | imm5Of(size, lane)<<16 | (vn&31)<<5 | uint32(xt)
+	if size == 3 {
+		w |= 1 << 30
+	}
+	a.emit(w)
+}
+
+// dupGeneral emits DUP Vd.T, Xn: 0 Q 001110000 imm5 000011 Rn Rd (q: the
+// 16-byte form, else 8-byte; Xn is the general register).
+func (a *asm) dupGeneral(q bool, d uint32, size uint32, xn reg) {
+	w := uint32(0x0e000c00) | imm5Of(size, 0)<<16 | uint32(xn)<<5 | d&31
+	if q {
+		w |= 1 << 30
+	}
+	a.emit(w)
+}
+
 // Branches. Offsets are in words, relative to the branch.
 
 // b emits B to the word at off.

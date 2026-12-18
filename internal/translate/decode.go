@@ -52,6 +52,28 @@ type insn struct {
 	word uint32
 	op   op
 
+	// env: a copied instruction that depends on the guest's FPCR or may
+	// set FPSR (must run with the guest's FPCR and FPSR in the host's).
+	env bool
+	// vstruct: an AdvSIMD structure load or store (LD1..LD4, ST1..ST4,
+	// LD1R..LD4R): opLoadStore with the bytes vtotal and, for post-index,
+	// the immediate vtotal or guest register rm (vpostReg).
+	vstruct  bool
+	vtotal   int64
+	vpostReg bool
+	vregs    uint8 // vstruct: registers the instruction names (1..4)
+	vinter   uint8 // vstruct: 0 LD1..LD4 / ST1..ST4 and LD1R..LD4R: lanes; 1: LD1/2/3/4 (multiple)
+	velem    uint8 // vstruct: log2 of the element bytes (0..4: 1..16)
+	// vrep: LD1R..LD4R: the element read is replicated to the register
+	vrep bool
+	// vlane: single-lane forms (LD1..LD4 / ST1..ST4 one lane): the lane
+	// of the elements in the registers.
+	vlane uint8
+	// zeroUpper: a copied instruction whose result is written to the low
+	// 64 bits of Vd with the upper 64 zero (kwemu's setVd: scalar DUP and
+	// scalar ADDP).
+	zeroUpper bool
+
 	// opCopy: the register fields.
 	fields []field
 
@@ -317,37 +339,6 @@ func decodeDPReg(i *insn) {
 	}
 }
 
-// decodeSIMD recognises the SIMD&FP data-processing instructions that
-// are translated so far (copied: their V registers are the host's).
-func decodeSIMD(i *insn) {
-	w := i.word
-	if decodeFP(i) {
-		return
-	}
-	switch {
-	case w&0x9f20fc00 == 0x0e201c00: // AdvSIMD logical: AND, BIC, ORR, ORN, EOR, BSL, BIT, BIF
-		i.copy()
-	case w&0xbfe0fc00 == 0x0e000c00: // DUP (general): 0 Q 001110000 imm5 000011 Rn Rd
-		imm5 := bits(w, 20, 16)
-		q := bits(w, 30, 30)
-		if imm5&0xf == 0 || imm5&0xf == 8 && q == 0 {
-			return // reserved
-		}
-		i.copy(fRn)
-	case w&0x9ff80400 == 0x0f000400: // AdvSIMD modified immediate
-		// 0 Q op 0111100000 abc cmode o2 1 defgh Rd. o2 = 1 is FMOV
-		// (half precision, ARMv8.2); op = 1 with cmode 1111 is FMOV
-		// (double) with Q = 1 and unallocated with Q = 0.
-		if bits(w, 11, 11) == 1 {
-			return
-		}
-		if bits(w, 15, 12) == 15 && bits(w, 29, 29) == 1 && bits(w, 30, 30) == 0 {
-			return
-		}
-		i.copy()
-	}
-}
-
 // decodeFP recognises the ARMv8.0 scalar floating-point data-processing
 // instructions of single and double precision (ftype 00 and 01), which
 // run on the host as kwemu runs them (with the guest's FPCR and FPSR in
@@ -355,7 +346,8 @@ func decodeSIMD(i *insn) {
 // conditional compare and select, rounding to integral, conversions
 // between the two precisions and to and from general registers, and FMOV.
 // Half precision, fixed point and later instructions (FJCVTZS, FRINT32)
-// are kwemu's. It says whether w is one; i.op is opCopy then.
+// are kwemu's. It says whether w is one; i.op is opCopy then, and i.env
+// says whether it depends on FPCR or may set FPSR.
 func decodeFP(i *insn) bool {
 	w := i.word
 	ftype := bits(w, 23, 22)
@@ -373,12 +365,58 @@ func decodeFP(i *insn) bool {
 			i.copy(fRd)
 		case opcode == 6 && (rmode == 0 && sf == ftype || ftype == 2): // FMOV general <- FP
 			i.copy(fRd)
+			i.env = false
 		case opcode == 7 && (rmode == 0 && sf == ftype || ftype == 2): // FMOV FP <- general
 			i.copy(fRn)
+			i.env = false
+		default:
+			return false
+		}
+		if opcode < 6 {
+			i.env = true
+		}
+		return true
+	case w&0x7f200000 == 0x1e000000 && bits(w, 21, 21) == 0:
+		// fixed-point conversions: SF 0 S 11110 ftype 0 rmode 0 opcode 0 scale Rn Rd
+		// (kwemu fp.zig fixedConv): sf=0 needs scale >= 32; ftype 00/01;
+		// opcode 00010/00011 SCVTF, UCVTF; 11000/11001 FCVTZS, FCVTZU.
+		// The scale (fbits) is part of the encoding: the host runs it as
+		// it is.
+		sf, opcode, scale := bits(w, 31, 31), bits(w, 20, 16), bits(w, 15, 10)
+		if ftype > 1 || (sf == 0 && scale < 32) {
+			return false
+		}
+		switch opcode {
+		case 0b00010, 0b00011: // SCVTF, UCVTF
+			i.copy(fRn)
+			i.env = true
+		case 0b11000, 0b11001: // FCVTZS, FCVTZU
+			i.copy(fRd)
+			i.env = true
 		default:
 			return false
 		}
 		return true
+	case w&0xff207c00 == 0x1e204000: // data-processing, one source
+		switch opcode := bits(w, 20, 15); {
+		case opcode <= 3: // FMOV, FABS, FNEG, FSQRT
+			if ftype > 1 {
+				return false // half precision: kwemu's dp1T only single and double
+			}
+			i.env = opcode == 3
+		case opcode == 4, opcode == 5: // FCVT between single and double
+			if ftype > 1 {
+				return false // half precision (FEAT_FP16): kwemu emulates it; the host may not
+			}
+			i.env = true
+		case opcode >= 8 && opcode <= 12, opcode == 14, opcode == 15: // FRINTN, P, M, Z, A, X, I
+			if ftype > 1 {
+				return false // half precision: kwemu's dp1T only single and double
+			}
+			i.env = true
+		default:
+			return false
+		}
 	case ftype > 1:
 		return false
 	case w&0xff20fc07 == 0x1e202000: // FCMP, FCMPE (Rm, or #0.0 with Rm 0)
@@ -388,20 +426,16 @@ func decodeFP(i *insn) bool {
 		if bits(w, 2, 0) != 0 {
 			return false
 		}
-	case w&0xff207c00 == 0x1e204000: // data-processing, one source
-		switch opcode := bits(w, 20, 15); {
-		case opcode <= 3: // FMOV, FABS, FNEG, FSQRT
-		case opcode == 4 && ftype == 1, opcode == 5 && ftype == 0: // FCVT between single and double
-		case opcode >= 8 && opcode <= 12, opcode == 14, opcode == 15: // FRINTN, P, M, Z, A, X, I
-		default:
-			return false
-		}
+		i.env = true
 	case w&0xff200c00 == 0x1e200800: // data-processing, two sources
 		if bits(w, 15, 12) > 8 { // FMUL ... FNMUL
 			return false
 		}
+		i.env = true
 	case w&0xff000000 == 0x1f000000: // FMADD, FMSUB, FNMADD, FNMSUB
+		i.env = true
 	case w&0xff200c00 == 0x1e200400: // FCCMP, FCCMPE
+		i.env = true
 	case w&0xff200c00 == 0x1e200c00: // FCSEL
 	case w&0xff201fe0 == 0x1e201000: // FMOV (immediate)
 	default:
@@ -413,22 +447,19 @@ func decodeFP(i *insn) bool {
 
 // fpEnvWord says whether instruction w (one decode accepts) depends on
 // FPCR or sets FPSR's flags: floating-point arithmetic, comparisons,
-// conversions and rounding, and MRS and MSR of FPCR and FPSR. Moves of
-// bits (FMOV, FABS, FNEG, FCSEL, vector logic) do neither. A block runs
-// such an instruction only with the guest's FPCR and FPSR in the host's
-// (stubFPLoad).
+// conversions and rounding, the AdvSIMD floating-point arithmetic and
+// saturating integer operations, and MRS and MSR of FPCR and FPSR. Moves
+// of bits (FMOV, FABS, FNEG, FCSEL, vector logic) do neither. A block
+// runs such an instruction only with the guest's FPCR and FPSR in the
+// host's (stubFPLoad).
 func fpEnvWord(w uint32) bool {
 	switch {
 	case w&0xffffffc0 == 0xd53b4400, w&0xffffffc0 == 0xd51b4400: // MRS, MSR of FPCR, FPSR
 		return true
-	case w&0x7f20fc00 == 0x1e200000: // conversion between FP and integer
-		return bits(w, 18, 16) < 6 // not FMOV
-	case w&0xff207c00 == 0x1e204000: // one source
-		return bits(w, 20, 15) > 2 // not FMOV, FABS, FNEG
-	case w&0xff200c00 == 0x1e200c00, w&0xff201fe0 == 0x1e201000: // FCSEL, FMOV (immediate)
-		return false
-	case w&0x5f000000 == 0x1e000000, w&0x5f000000 == 0x1f000000: // other scalar FP (ftype checked by decodeFP)
-		return true
+	case w&0x5f000000 == 0x1e000000, w&0x5f000000 == 0x1f000000: // scalar FP (decodeFP decides)
+		return decode(w).env
+	case w&0x0e000000 == 0x0e000000, w&0xbe000000 == 0x0c000000: // AdvSIMD data processing, structure loads and stores
+		return decode(w).env
 	}
 	return false
 }
@@ -548,6 +579,8 @@ func decodeSystem(i *insn) {
 func decodeLoadStore(i *insn) {
 	w := i.word
 	switch {
+	case w&0xbe000000 == 0x0c000000: // AdvSIMD structure loads and stores
+		decodeSIMDStruct(i)
 	case w&0x3f000000 == 0x08000000: // load/store exclusive, ordered
 		// LDXR, LDAXR, STXR, STLXR (o2 = 0, o1 = 0) and LDXP, LDAXP,
 		// STXP, STLXP (o1 = 1, a W or X pair), with Rt2 (where there is
