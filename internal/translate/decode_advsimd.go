@@ -34,6 +34,29 @@ var isa = featLSE
 // w&0x0e000000 == 0x0e000000): the scalar floating-point instructions
 // decodeFP takes, the AdvSIMD ones below, and the crypto space and later
 // versions' encodings, which are left to kwemu.
+// simdMask selects the AdvSIMD data-processing families translated:
+// bit 0 copy (vector), 1 table, 2 permute, 3 ext, 4 modified immediate,
+// 5 logical, 6 arithmetic (vector), 7 scalar copy, 8 arithmetic (scalar).
+// All bits set normally; SetSIMDMask lets diagnostics clear them.
+var simdMask uint32 = ^uint32(0)
+
+// SetSIMDMask sets which AdvSIMD data-processing families decodeSIMD
+// translates; the others are left to kwemu.
+func SetSIMDMask(m uint32) { simdMask = m }
+
+const (
+	simdCopy = 1 << iota
+	simdTable
+	simdPermute
+	simdExt
+	simdModImm
+	simdLogical
+	simdArithV
+	simdScalarCopy
+	simdArithS
+	simdStruct // bit 9: structure loads/stores (LD1..ST4, LD1R..LD4R)
+)
+
 func decodeSIMD(i *insn) {
 	w := i.word
 	if decodeFP(i) {
@@ -52,8 +75,14 @@ func decodeSIMD(i *insn) {
 	}
 	if top&1 != 0 { // AdvSIMD scalar (01x1)
 		if w&0xdfe08400 == 0x5e000400 { // scalar copy: DUP (element)
+			if simdMask&simdScalarCopy == 0 {
+				return
+			}
 			decodeSIMDScalarCopy(i)
 		} else {
+			if simdMask&simdArithS == 0 {
+				return
+			}
 			decodeSIMDArith(i, true)
 		}
 		return
@@ -61,18 +90,39 @@ func decodeSIMD(i *insn) {
 	// AdvSIMD vector (0xx0).
 	switch {
 	case w&0x9fe08400 == 0x0e000400: // copy: DUP, INS, UMOV, SMOV
+		if simdMask&simdCopy == 0 {
+			return
+		}
 		decodeSIMDVectorCopy(i)
 	case w&0xbf208c00 == 0x0e000000: // table lookup: TBL, TBX
+		if simdMask&simdTable == 0 {
+			return
+		}
 		decodeSIMDTable(i)
 	case w&0xbf208c00 == 0x0e000800: // permute: UZP, TRN, ZIP
+		if simdMask&simdPermute == 0 {
+			return
+		}
 		decodeSIMDPermute(i)
 	case w&0xbf208400 == 0x2e000000: // extract: EXT
+		if simdMask&simdExt == 0 {
+			return
+		}
 		decodeSIMDExt(i)
 	case w&0x9ff80400 == 0x0f000400: // modified immediate: MOVI, MVNI, ORR, BIC, FMOV
+		if simdMask&simdModImm == 0 {
+			return
+		}
 		decodeSIMDModifiedImm(i)
 	case w&0x9f20fc00 == 0x0e201c00: // three same, logical: AND, BIC, ORR, ORN, EOR, BSL, BIT, BIF
+		if simdMask&simdLogical == 0 {
+			return
+		}
 		i.copy()
 	default:
+		if simdMask&simdArithV == 0 {
+			return
+		}
 		decodeSIMDArith(i, false)
 	}
 }
@@ -913,6 +963,7 @@ func decodeSIMDStruct(i *insn) {
 		i.vregs, i.vinter, i.velem, i.vlane, i.vrep = nregs, 0, uint8(scale), uint8(lane), rep
 	}
 	i.vstruct = true
+	i.vq = q
 	i.op = opLoadStore
 	i.load = l
 	i.simd = true
@@ -930,3 +981,6 @@ func decodeSIMDStruct(i *insn) {
 	i.rn = bits(w, 9, 5)
 	i.rt = bits(w, 4, 0)
 }
+
+// SIMDMaskValue reports the mask SetSIMDMask set.
+func SIMDMaskValue() uint32 { return simdMask }

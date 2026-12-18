@@ -232,6 +232,9 @@ func ldstPairQ(l, t1, t2 uint32, n reg, off int64) uint32 {
 // low 64 bits of Vd, the upper 64 zero, as kwemu's scalar results have.
 func (a *asm) dupD(d uint32) { a.emit(0x5e080400 | (d&31)<<5 | (d & 31)) }
 
+// moviZero emits MOVI Vd.4S, #0: all 128 bits of Vd zero.
+func (a *asm) moviZero(d uint32) { a.emit(0x4f000400 | d&31) }
+
 // ldrReg emits LDR (register offset, no extend, scale 0) of 1<<size bytes
 // zero-extended into Xt: LDRB/H/W/X Xt, [Xn, Xm] (size 0..3).
 func (a *asm) ldrReg(size uint32, t, n, m reg) {

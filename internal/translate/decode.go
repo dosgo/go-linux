@@ -70,6 +70,9 @@ type insn struct {
 	// vlane: single-lane forms (LD1..LD4 / ST1..ST4 one lane): the lane
 	// of the elements in the registers.
 	vlane uint8
+	// vq: vstruct: the Q bit (the 16-byte register form). A 64-bit (Q=0)
+	// destination zeroes the upper half of the register, like a D write.
+	vq bool
 	// zeroUpper: a copied instruction whose result is written to the low
 	// 64 bits of Vd with the upper 64 zero (kwemu's setVd: scalar DUP and
 	// scalar ADDP).
@@ -581,6 +584,9 @@ func decodeLoadStore(i *insn) {
 	w := i.word
 	switch {
 	case w&0xbe000000 == 0x0c000000: // AdvSIMD structure loads and stores
+		if simdMask&simdStruct == 0 {
+			return
+		}
 		decodeSIMDStruct(i)
 	case w&0x3f000000 == 0x08000000: // load/store exclusive, ordered
 		// LDXR, LDAXR, STXR, STLXR (o2 = 0, o1 = 0) and LDXP, LDAXP,

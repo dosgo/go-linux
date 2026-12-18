@@ -107,6 +107,50 @@ type CPU struct {
 	pc, nzcv uint64
 
 	stats Stats
+
+	// hotSamples counts the guest pcs translated code last entered, for
+	// diagnostics (CPU.HotSamples); not part of Stats because it is only
+	// read through HotSamples.
+	hotSamples [16]struct {
+		pc uint64
+		n  uint64
+	}
+}
+
+// noteHot counts pc in the small sample table (Misra-Gries: once full, a pc
+// not in the table decrements every count, so frequent pcs stay on top).
+func (c *CPU) noteHot(pc uint64) {
+	for i := range c.hotSamples {
+		if c.hotSamples[i].n != 0 && c.hotSamples[i].pc == pc {
+			c.hotSamples[i].n++
+			return
+		}
+	}
+	for i := range c.hotSamples {
+		if c.hotSamples[i].n == 0 {
+			c.hotSamples[i].pc, c.hotSamples[i].n = pc, 1
+			return
+		}
+	}
+	for i := range c.hotSamples {
+		c.hotSamples[i].n--
+		if c.hotSamples[i].n == 0 {
+			c.hotSamples[i].pc, c.hotSamples[i].n = pc, 1
+			return
+		}
+	}
+}
+
+// HotSamples reports the guest pcs the CPU entered most often, as
+// "pc:count" pairs separated by spaces.
+func (c *CPU) HotSamples() string {
+	out := ""
+	for _, h := range c.hotSamples {
+		if h.n != 0 {
+			out += fmt.Sprintf("0x%x:%d ", h.pc, h.n)
+		}
+	}
+	return out
 }
 
 // Stats counts what the CPU did.
@@ -209,13 +253,112 @@ func NewShared(epochAddr uint64) (*CPU, error) {
 	return c, nil
 }
 
+// The kernel publishes each code invalidation of another CPU as a record
+// in the shared code epoch area (unkernel a64/tier.zig): the epoch counter
+// at offset 0, a journal version at 8, and the latest 512 records at 128,
+// each (epoch << 24) | linear page number. Reading it lets a CPU retire
+// only the pages another CPU changed instead of every translation.
+const (
+	codeJournalVersion = 0x4b57434f44450001
+	codeJournalOffset  = 128
+	codeJournalSize    = 512
+	codePageBits       = 24
+	codePageUnknown    = uint64(1<<codePageBits) - 1
+)
+
 func (c *CPU) checkCodeEpoch() {
 	epoch := atomic.LoadUint64((*uint64)(unsafe.Pointer(&c.mem[c.epochAddr])))
 	if epoch != c.seenEpoch {
+		seen := c.seenEpoch
 		c.seenEpoch = epoch
 		c.st.misc[miscCodeEpochSeen] = epoch
+		if c.retireJournal(seen, epoch) {
+			return
+		}
 		c.FlushAll()
 		c.resetArena()
+	}
+}
+
+// retireJournal retires the linear pages the kernel's code journal names
+// between the seen epoch and end; false when the journal cannot be read
+// (an old kernel, an overflowed ring or a global invalidation), where the
+// caller flushes everything.
+func (c *CPU) retireJournal(seen, end uint64) bool {
+	if end < seen || end-seen > codeJournalSize || end>>(64-codePageBits) != 0 {
+		return false
+	}
+	if uint64(len(c.mem)) < c.epochAddr+codeJournalOffset+codeJournalSize*8 {
+		return false
+	}
+	if c.le64(c.epochAddr+8) != codeJournalVersion {
+		return false
+	}
+	var pages [codeJournalSize]uint32
+	n := 0
+	last := codePageUnknown
+	for seq := seen + 1; seq <= end; seq++ {
+		off := c.epochAddr + codeJournalOffset + (seq&(codeJournalSize-1))*8
+		rec := atomic.LoadUint64((*uint64)(unsafe.Pointer(&c.mem[off])))
+		page := rec & codePageUnknown
+		if rec>>codePageBits != seq || page == codePageUnknown {
+			return false
+		}
+		if page == last {
+			continue
+		}
+		last = page
+		pages[n] = uint32(page)
+		n++
+	}
+	if n == 0 {
+		return true
+	}
+	c.retirePages(pages[:n])
+	return true
+}
+
+// retirePages forgets the translations, TLB entries and fetch walks of the
+// given linear page numbers. Other pages' translations stay.
+func (c *CPU) retirePages(pages []uint32) {
+	c.st.clearPageCaches()
+	retired := func(host uint64) bool {
+		for _, p := range pages {
+			if host == uint64(c.base)+uint64(p)<<12 {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range c.st.tlb {
+		for w := range c.st.tlb[i] {
+			e := &c.st.tlb[i][w]
+			if e[0] != invalidTag && retired(e[1]) {
+				e[0], e[1] = invalidTag, 0
+			}
+			if e[2] != invalidTag && retired(e[3]) {
+				e[2], e[3] = invalidTag, 0
+			}
+		}
+	}
+	linRetired := func(lin uint64) bool {
+		for _, p := range pages {
+			if lin == uint64(p)<<12 {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range c.fetch {
+		f := &c.fetch[i]
+		if f.flushes != 0 && linRetired(f.lin) {
+			*f = fetchWalk{}
+		}
+	}
+	for _, p := range pages {
+		if lin := uint64(p) << 12; c.pages[lin] != nil {
+			c.dropPage(lin)
+		}
 	}
 }
 
@@ -365,6 +508,7 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 			}
 			c.checkCodeEpoch()
 		}
+		c.noteHot(c.pc)
 		b := c.lookup(cpu, c.pc)
 		if b == nil || b.n == 0 {
 			ev, ok := c.cold(cpu, regs, &left, kwemu)

@@ -741,30 +741,27 @@ func (b *builder) simdStructAccess(i insn) {
 			b.simdWhole(16*int64(r), 16, (i.rt+r)&31, i.load)
 		}
 	case i.vinter == 1:
+		if i.load && !i.vq {
+			// The D-register form writes the low 64 bits and zeroes the
+			// upper half (kwemu's setVec(Q=0)); clear before the lanes.
+			for r := uint32(0); r < uint32(i.vregs); r++ {
+				b.a.moviZero((i.rt + r) & 31)
+			}
+		}
 		off := int64(0)
 		lanes := regBytes / eb
 		for e := int64(0); e < lanes; e++ {
 			for r := uint32(0); r < uint32(i.vregs); r++ {
 				v := (i.rt + r) & 31
-				if eb == 8 && regBytes == 8 && e == 0 {
-					// LD2 {v0.1d,...}: the whole D register
-					b.simdWhole(off, 8, v, i.load)
-				} else {
-					b.simdLane(off, i.velem, v, e, i.load)
-				}
+				b.simdLane(off, i.velem, v, e, i.load)
 				off += eb
 			}
 		}
 	case i.vrep:
 		for r := uint32(0); r < uint32(i.vregs); r++ {
-			b.simdRep(eb*int64(r), i.velem, (i.rt+r)&31, i.load)
+			b.simdRep(eb*int64(r), i.velem, (i.rt+r)&31, i.load, i.vq)
 		}
-	default: // single-lane LD1..LD4 / ST1..ST4, LD1/ST1 multiple with D
-		if i.vregs == 1 && i.velem == 3 && !i.vrep {
-			// LD1/ST1 {v0.1d} (8 bytes) or {v0.2d} (16 bytes)
-			b.simdWhole(0, int(i.vtotal), i.rt&31, i.load)
-			return
-		}
+	default: // single-lane LD1..LD4 / ST1..ST4
 		for r := uint32(0); r < uint32(i.vregs); r++ {
 			v := (i.rt + r) & 31
 			b.simdLane(eb*int64(r), i.velem, v, int64(i.vlane), i.load)
@@ -805,12 +802,17 @@ func (b *builder) simdLane(off int64, velem uint8, v uint32, lane int64, load bo
 	b.at3(off)
 	switch velem {
 	case 3: // 8-byte element: D lane (lane 0 or 1 of a Q register)
+		if lane == 0 && !load {
+			// A store reads only lane 0, which is the D register.
+			b.a.strVReg(false, reg(v), t1, t3)
+			return
+		}
 		if lane == 0 {
-			if load {
-				b.a.ldrVReg(false, reg(v), t1, t3)
-			} else {
-				b.a.strVReg(false, reg(v), t1, t3)
-			}
+			// A load writes lane 0 only: the upper lane is preserved
+			// (kwemu's setElem), so LDR Xt + INS, not LDR D (which
+			// would zero lane 1).
+			b.a.ldrReg(3, t0, t1, t3)
+			b.a.insElem(v, 3, t0, 0)
 			return
 		}
 		if load {
@@ -849,7 +851,8 @@ func (b *builder) simdLane(off int64, velem uint8, v uint32, lane int64, load bo
 
 // simdRep emits the LD1R..LD4R access: one element of 1<<velem bytes read
 // and replicated to every lane of v (or, storing, the low element of v).
-func (b *builder) simdRep(off int64, velem uint8, v uint32, load bool) {
+// q is the instruction's Q bit: Q = 0 leaves the upper half zero.
+func (b *builder) simdRep(off int64, velem uint8, v uint32, load bool, q bool) {
 	b.at3(off)
 	v &= 31
 	if velem == 4 { // 16-byte elements: the whole register
@@ -863,13 +866,15 @@ func (b *builder) simdRep(off int64, velem uint8, v uint32, load bool) {
 	if load {
 		b.a.ldrReg(uint32(velem), t0, t1, t3)
 		if velem == 3 {
-			// 64-bit element into a D register (Q = 0): DUP Vd.2D, then
-			// the upper half zeroed, as kwemu's setVec(Q=0) leaves it.
+			// 64-bit element: DUP Vd.2D fills both lanes; Q = 0 keeps
+			// only the low one (kwemu's setVec(Q=0)).
 			b.a.dupGeneral(true, v, 3, t0)
-			b.a.dupD(v)
-			return
+		} else {
+			b.a.dupGeneral(true, v, uint32(velem), t0)
 		}
-		b.a.dupGeneral(true, v, uint32(velem), t0)
+		if !q {
+			b.a.dupD(v)
+		}
 		return
 	}
 	b.a.umovElem(uint32(velem), t0, v, 0)
