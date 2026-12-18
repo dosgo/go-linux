@@ -194,8 +194,10 @@ func (d *Dir) Create(path string, perm uint32) (p9.File, error) {
 		return nil, err
 	}
 	// Android applies the app umask (077) to created files; restore the
-	// guest's requested mode (e.g. 0755 for executables).
-	if err := d.root.Chmod(name, fs.FileMode(perm).Perm()); err != nil {
+	// guest's requested mode (e.g. 0755 for executables) through an fd:
+	// os.Root.Chmod calls fchmodat2(AT_SYMLINK_NOFOLLOW), which Android
+	// 14's seccomp policy rejects with SIGSYS (killing the app).
+	if err := d.chmod(name, fs.FileMode(perm).Perm()); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -323,6 +325,12 @@ func (d *Dir) Link(target, path string) error {
 		return createErr
 	}
 	_, copyErr := io.Copy(out, in)
+	if copyErr == nil {
+		// The app umask masks the mode OpenFile applied; set it on the
+		// fd (see Create): os.Root.Chmod's fchmodat2 is SIGSYS on
+		// Android 14.
+		copyErr = out.Chmod(fi.Mode().Perm())
+	}
 	closeErr := out.Close()
 	if copyErr == nil {
 		copyErr = closeErr
@@ -331,7 +339,22 @@ func (d *Dir) Link(target, path string) error {
 		_ = d.root.Remove(newName)
 		return copyErr
 	}
-	return d.root.Chmod(newName, fi.Mode().Perm())
+	return nil
+}
+
+// chmod changes name's mode through an open fd. os.Root.Chmod uses
+// fchmodat2(AT_SYMLINK_NOFOLLOW), which Android 14's seccomp policy kills
+// the process for (SIGSYS, syscall 452); fchmod is allowed. The name must
+// not be a link, as its callers already ensure.
+func (d *Dir) chmod(name string, mode fs.FileMode) error {
+	f, err := d.root.Open(name)
+	if err != nil {
+		return err
+	}
+	if err := namedFile(d.root, name, f); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	return errors.Join(f.Chmod(mode), f.Close())
 }
 
 func (d *Dir) SetAttr(path string, attr p9.SetAttr) error {
@@ -361,7 +384,7 @@ func (d *Dir) SetAttr(path string, attr p9.SetAttr) error {
 		}
 	}
 	if attr.Mode != nil {
-		if err := d.root.Chmod(name, fs.FileMode(*attr.Mode).Perm()); err != nil {
+		if err := d.chmod(name, fs.FileMode(*attr.Mode).Perm()); err != nil {
 			return err
 		}
 	}
