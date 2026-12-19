@@ -52,6 +52,29 @@ echo "$name" > "$1/etc/hostname"
 echo "127.0.0.1 $name" >> "$1/etc/hosts"
 "$2" "$1"`
 
+// enterRootBlock is enterRoot for a root overlay attached as a native guest
+// block device (/dev/wdb) instead of a hostfs file set up with losetup. The
+// guest's ext4 driver reads and writes the host file through the kernel's
+// block device (ReadAt/WriteAt), skipping the p9/hostfs file protocol that
+// makes many small writes expensive. wda is still the read-only distro image.
+const enterRootBlock = `set -e
+image=$1.image changes=$1.changes
+mkdir -p "$1" "$image" "$changes"
+mount -t erofs -o ro /dev/wda "$image"
+mount -t ext4 -o rw,commit=1 /dev/wdb "$changes"
+mkdir -p "$changes/upper" "$changes/work"
+mount -t overlay overlay -o "lowerdir=$image,upperdir=$changes/upper,workdir=$changes/work" "$1"
+mkdir -p "$1/proc" "$1/sys" "$1/dev" "$1/etc"
+[ -d "$1/tmp" ] || mkdir -m 1777 "$1/tmp"
+mount -t sysfs sysfs "$1/sys"
+mount --rbind /dev "$1/dev"
+[ ! -s /etc/resolv.conf ] || cat /etc/resolv.conf > "$1/etc/resolv.conf"
+[ -e "$1/etc/hosts" ] || echo '127.0.0.1 localhost' > "$1/etc/hosts"
+name=${3:-$(hostname)}
+echo "$name" > "$1/etc/hostname"
+echo "127.0.0.1 $name" >> "$1/etc/hosts"
+"$2" "$1"`
+
 // root is the directory of the guest that the machine's programs have
 // as their root: empty for the guest's own.
 func (vm *Machine) root() string {
@@ -70,10 +93,13 @@ func (vm *Machine) enterImage(ctx context.Context) error {
 		return err
 	}
 	diskPath := ""
-	if vm.config.RootDiskImage != "" {
+	script := enterRoot
+	if vm.config.RootDiskBlock != nil {
+		script = enterRootBlock
+	} else if vm.config.RootDiskImage != "" {
 		diskPath = "/run/go-linux/hostdisk/" + vm.config.RootDiskImage
 	}
-	if err := vm.runSystem(ctx, "sh", "-c", enterRoot, "sh", imageRoot, guestInit, vm.config.Network.Name, diskPath); err != nil {
+	if err := vm.runSystem(ctx, "sh", "-c", script, "sh", imageRoot, guestInit, vm.config.Network.Name, diskPath); err != nil {
 		return fmt.Errorf("linux: the image's root: %w", err)
 	}
 	return nil

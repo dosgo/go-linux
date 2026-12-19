@@ -56,6 +56,14 @@ type Config struct {
 	// memory. The image must already contain an ext4 file system; the
 	// guest attaches it to /dev/loop0.
 	RootDiskImage string
+
+	// RootDiskBlock, when not nil, is the writable overlay disk attached as a
+	// native block device (/dev/wdb) instead of a file served over hostfs and
+	// set up with losetup. Reader/Writer talk directly to the host file with
+	// ReadAt/WriteAt, so guest block IO skips the p9/hostfs protocol. Size must
+	// be the disk size in bytes. Requires RootDiskImage to be empty (the native
+	// block device replaces the loop-backed root disk).
+	RootDiskBlock *DiskFile
 	// Programs are programs of the host the guest runs as its own.
 	// Without any, every program of the guest runs on its emulated
 	// processor.
@@ -404,6 +412,13 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	if config.Image != nil {
 		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: config.Image, Size: config.Image.Size()})
 	}
+	if config.RootDiskBlock != nil {
+		cfg.Disks = append(cfg.Disks, kernel.Disk{
+			Reader: config.RootDiskBlock,
+			Writer: config.RootDiskBlock,
+			Size:   config.RootDiskBlock.Size,
+		})
+	}
 	mounts, err := resolveMounts(config.Mounts)
 	if err != nil {
 		return nil, err
@@ -646,6 +661,16 @@ func OpenImageFile(path string) (*ImageFile, error) {
 	}
 	return &ImageFile{file: f, size: st.Size()}, nil
 }
+
+// DiskFile is a host file used as a native guest block device. It implements
+// io.ReaderAt and io.WriterAt for kernel.Disk.
+type DiskFile struct {
+	File *os.File
+	Size int64
+}
+
+func (d *DiskFile) ReadAt(p []byte, off int64) (int, error)  { return d.File.ReadAt(p, off) }
+func (d *DiskFile) WriteAt(p []byte, off int64) (int, error) { return d.File.WriteAt(p, off) }
 
 // ImageFile is an Image read from a file.
 type ImageFile struct {
