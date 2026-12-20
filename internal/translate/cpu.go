@@ -179,20 +179,7 @@ type block struct {
 
 // New returns a CPU, or an error where translated code cannot run.
 func New() (*CPU, error) {
-	a, err := newArena()
-	if err != nil {
-		return nil, err
-	}
-	st, err := a.newState()
-	if err != nil {
-		a.release() //nolint:errcheck // the error above is the one to report
-		return nil, err
-	}
-	c := &CPU{st: st, arena: a, pages: map[uint64]*codePage{}, vpages: map[uint64][]uint32{}, metered: map[uint32]uint32{}, flushes: 1, gen: 1}
-	c.st.clearTLB()
-	c.st.clearPageCaches()
-	c.st.clearJump()
-	return c, nil
+	return newCPU(0)
 }
 
 // NewShared returns a translator for a vCPU sharing guest RAM. epochAddr
@@ -201,11 +188,26 @@ func NewShared(epochAddr uint64) (*CPU, error) {
 	if epochAddr == 0 || epochAddr&7 != 0 {
 		return nil, fmt.Errorf("translate: invalid code epoch address %#x", epochAddr)
 	}
-	c, err := New()
+	return newCPU(epochAddr)
+}
+
+// newCPU builds a CPU; shared (epochAddr != 0) CPUs poll the interrupt
+// word and code epoch at every block entry, so their dispatch stub does
+// not check the interrupt word too.
+func newCPU(epochAddr uint64) (*CPU, error) {
+	a, err := newArena(epochAddr != 0)
 	if err != nil {
 		return nil, err
 	}
-	c.epochAddr = epochAddr
+	st, err := a.newState()
+	if err != nil {
+		a.release() //nolint:errcheck // the error above is the one to report
+		return nil, err
+	}
+	c := &CPU{st: st, arena: a, pages: map[uint64]*codePage{}, vpages: map[uint64][]uint32{}, metered: map[uint32]uint32{}, flushes: 1, gen: 1, epochAddr: epochAddr}
+	c.st.clearTLB()
+	c.st.clearPageCaches()
+	c.st.clearJump()
 	return c, nil
 }
 
@@ -969,6 +971,16 @@ func (c *CPU) fill(cpu uint64) bool {
 		if i.pair {
 			total *= 2
 		}
+	case opAtomic:
+		// The LSE read-modify-write operations and CAS write the memory:
+		// the write half of the TLB entry, as a store's, so that the
+		// translated block's own check of a page that holds translated
+		// code misses and Go drops it.
+		va, total = c.st.regs[i.rn], uint64(1)<<i.size
+	case opOrdered:
+		// LDAR (a read: the read half) and STLR (a write: the write half,
+		// as a store's).
+		va, total = c.st.regs[i.rn], uint64(1)<<i.size
 	default:
 		return false
 	}
@@ -1184,18 +1196,31 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 const noMetered = ^uint32(0)
 
 // translationWord ends the native block before an instruction that must
-// execute in kwemu. This covers the exclusive/ordered class, LSE atomics,
-// CLREX, DSB, DMB and ISB. Some are already unsupported by decode.
+// execute in kwemu. This covers the exclusive class and CASP/CLREX (the
+// ordered loads and stores, the LSE read-modify-write operations and
+// CAS when the host implements LSE, and the DSB, DMB and ISB barriers
+// are translated natively, so the block goes on past them).
 func (c *CPU) translationWord(addr uint64) uint32 {
 	w := c.le32(addr)
 	if c.epochAddr == 0 {
 		return w
 	}
 	switch {
-	case w&0x3f000000 == 0x08000000, // exclusives, LDAR/STLR, CAS(P)
-		w&0x3f200c00 == 0x38200000, // LSE read-modify-write
-		w&0xfffff01f == 0xd503301f: // barriers and CLREX
+	case w&0x3f000000 == 0x08000000: // exclusives, ordered, CAS(P)
+		if d := decode(w); d.op == opOrdered || d.op == opAtomic && hostLSE {
+			return w
+		}
 		return 0 // undefined, so the translator stops before it
+	case w&0x3f200c00 == 0x38200000: // LSE read-modify-write
+		if hostLSE && decode(w).op == opAtomic {
+			return w
+		}
+		return 0
+	case w&0xfffff01f == 0xd503301f: // barriers and CLREX
+		if decode(w).op == opBarrier {
+			return w
+		}
+		return 0
 	}
 	return w
 }

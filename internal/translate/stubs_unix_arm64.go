@@ -14,9 +14,9 @@ package translate
 // return to enter.
 //
 // dispatch (x17 = guest pc): exit with exitIRQ if the interrupt word
-// is set; branch to pc's translation if pc is word-aligned and below
-// 2^48 and the jump cache has it in the current epoch, else exit with
-// exitLookup.
+// is set (not shared CPUs: the target block's poll checks it); branch
+// to pc's translation if pc is word-aligned and below 2^48 and the jump
+// cache has it in the current epoch, else exit with exitLookup.
 //
 // unlinked (x17 = a link slot's number): what a link slot holds until
 // its block is linked: dispatch to the slot's pc, and on a hit link the
@@ -27,16 +27,27 @@ package translate
 //
 // No stub changes the flags.
 
-// homes in the order the stubs load and store them: pairs at slot(g).
-var homePairs = [][2]uint32{
-	{0, 1}, {2, 3}, {4, 5}, {6, 7}, {8, 9}, {10, 11}, {12, 13}, {14, 15}, {19, 20}, {21, 22},
-}
-
-var homeSingles = []uint32{23, 30}
+// homePairs and homeSingles are the guest registers that have a home,
+// in the order the stubs load and store them: pairs whose slots are
+// side by side (guest registers g and g+1), and singles.
+var homePairs, homeSingles = func() (pairs [][2]uint32, singles []uint32) {
+	for g := uint32(0); g < 32; g++ {
+		if home[g] == noHome {
+			continue
+		}
+		if g+1 < 32 && home[g+1] != noHome {
+			pairs = append(pairs, [2]uint32{g, g + 1})
+			g++
+			continue
+		}
+		singles = append(singles, g)
+	}
+	return pairs, singles
+}()
 
 // stubCode returns the stubs' code, the index of entry, and the index of
 // each stub.
-func stubCode() (words []uint32, entry int, offs [numStubs]int) {
+func stubCode(shared bool) (words []uint32, entry int, offs [numStubs]int) {
 	var a asm
 	regs := func() { a.subImm(t0, regS, 256) }
 
@@ -45,10 +56,10 @@ func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 	a.strImm(3, 30, regS, 8*miscHostLR)
 	regs()
 	for _, p := range homePairs {
-		a.ldpX(reg(p[0]), reg(p[1]), t0, 8*int64(p[0]))
+		a.ldpX(home[p[0]], home[p[1]], t0, 8*int64(p[0]))
 	}
 	for _, g := range homeSingles {
-		a.ldrImm(3, reg(g), t0, 8*uint64(g))
+		a.ldrImm(3, home[g], t0, 8*uint64(g))
 	}
 	vregs := func() { a.ldrImm(3, t0, regS, 8*miscVRegs) }
 	vregs()
@@ -67,10 +78,10 @@ func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 	a.strImm(3, t0, regS, 8*miscNZCV)
 	regs()
 	for _, p := range homePairs {
-		a.stpX(reg(p[0]), reg(p[1]), t0, 8*int64(p[0]))
+		a.stpX(home[p[0]], home[p[1]], t0, 8*int64(p[0]))
 	}
 	for _, g := range homeSingles {
-		a.strImm(3, reg(g), t0, 8*uint64(g))
+		a.strImm(3, home[g], t0, 8*uint64(g))
 	}
 	vregs()
 	for q := uint32(0); q < 32; q += 2 {
@@ -117,10 +128,16 @@ func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 		} else {
 			offs[stubDispatch] = a.pos()
 		}
-		a.ldrImm(3, t0, regS, 8*miscIRQ)
-		a.ldrImm(2, t0, t0, 0)
-		irq := a.pos()
-		a.cbnz(false, t0, 0)
+		irq := -1
+		if !shared {
+			// Shared blocks poll the interrupt word at their entry (the
+			// target block of every dispatch), so only a CPU whose blocks
+			// do not poll checks it here.
+			a.ldrImm(3, t0, regS, 8*miscIRQ)
+			a.ldrImm(2, t0, t0, 0)
+			irq = a.pos()
+			a.cbnz(false, t0, 0)
+		}
 		// A pc of 2^48 or more, or not word-aligned, has no translation,
 		// and its tag (state.go, jumpTag) could be another's: bits 48-63
 		// mix with the epoch's (an old epoch's entry would match), and
@@ -178,27 +195,30 @@ func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 		a.patch(high, a.pos())
 		a.movz(t0, exitLookup, 0)
 		a.b(offs[stubExit] - a.pos())
-		a.patch(irq, a.pos())
-		a.movz(t0, exitIRQ, 0)
-		a.b(offs[stubExit] - a.pos())
+		if irq >= 0 {
+			a.patch(irq, a.pos())
+			a.movz(t0, exitIRQ, 0)
+			a.b(offs[stubExit] - a.pos())
+		}
 	}
 
 	// poll: x17 points just past the block's fixed poll call. No
 	// guest instruction has run, so Go can refund the entry charge.
 	offs[stubPoll] = a.pos()
+	// Both tests (interrupt word, code epoch) in one: the two pointers are
+	// loaded before either acquire load, then the results OR'd and one
+	// branch taken if either is set. Uses x27; leaves the flags alone.
 	a.ldrImm(3, t0, regS, 8*miscIRQ)
-	a.ldar(false, t0, t0)
-	pending := a.pos()
-	a.cbnz(false, t0, 0)
-	a.ldrImm(3, t0, regS, 8*miscCodeEpochPtr)
-	a.ldar(true, t0, t0)
+	a.ldrImm(3, t3, regS, 8*miscCodeEpochPtr)
+	a.ldar(2, t0, t0)
+	a.ldar(3, t3, t3)
 	a.ldrImm(3, t2, regS, 8*miscCodeEpochSeen)
-	a.eorLSR(t0, t0, t2, 0)
-	changed := a.pos()
+	a.eorLSR(t3, t3, t2, 0)
+	a.orrReg(t0, t0, t3)
+	pending := a.pos()
 	a.cbnz(true, t0, 0)
 	a.br(t1)
 	a.patch(pending, a.pos())
-	a.patch(changed, a.pos())
 	a.subImm(t1, t1, 4*pollReturnWord)
 	a.movz(t0, exitPoll, 0)
 	a.b(offs[stubExit] - a.pos())

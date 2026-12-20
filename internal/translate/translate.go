@@ -35,10 +35,12 @@ import (
 
 const maxBlock = 64
 
-// A shared block charges its budget at words 0–1, then calls the poll
-// stub with its return address in x17. The stub uses that fixed offset
-// to recover the block's start when the poll stops execution.
-const pollReturnWord = 4
+// A shared block charges its budget at words 0–1, polls at words 2–9
+// (the interrupt word and the code epoch, inlined; on either set it
+// exits with exitPoll), and its body starts at pollReturnWord. The poll
+// stub (stubs_unix_arm64.go) is no longer called by blocks; its
+// pollReturnWord is the same body offset.
+const pollReturnWord = 10
 
 const pageSize = 4096
 
@@ -157,7 +159,7 @@ func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc ui
 			break
 		}
 		i := decode(w)
-		if i.op == opFallback {
+		if i.op == opFallback || i.op == opAtomic && !hostLSE {
 			break
 		}
 		ds = append(ds, i)
@@ -171,8 +173,24 @@ func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc ui
 	b := &builder{pc: pc, n: len(ds), metered: metered, shared: shared}
 	b.prologue()
 	if shared {
-		b.a.adr(t1, 2)
-		b.toStub(stubPoll)
+		// The entry poll: the interrupt word and the code epoch, both
+		// acquire loads, OR'd into one test; on either set, out of line
+		// x17 = the block's start and exit with exitPoll (Go refunds the
+		// charge and services the interrupt or the invalidation). Uses
+		// x16, x24 and x27; leaves the flags and x17 alone on its path on.
+		b.a.ldrImm(3, t0, regS, 8*miscIRQ)
+		b.a.ldrImm(3, t3, regS, 8*miscCodeEpochPtr)
+		b.a.ldar(2, t0, t0)
+		b.a.ldar(3, t3, t3)
+		b.a.ldrImm(3, t2, regS, 8*miscCodeEpochSeen)
+		b.a.eorLSR(t3, t3, t2, 0)
+		b.a.orrReg(t0, t0, t3)
+		b.a.cbnz(true, t0, 0)
+		b.later(func(b *builder) {
+			b.a.adr(t1, 0-b.a.pos())
+			b.a.movz(t0, exitPoll, 0)
+			b.toStub(stubExit)
+		})
 	}
 	fpEnv := false
 	for _, i := range ds {
@@ -409,6 +427,11 @@ func (b *builder) insn(i insn) bool {
 	case opCopy:
 		b.copyInsn(i)
 	case opNOP:
+	case opBarrier:
+		// DSB, DMB, ISB: the guest and the host are aarch64, so the
+		// host's own barrier has the guest's ordering across the host's
+		// threads (the guest's CPUs) and its effects.
+		b.a.emit(i.word)
 	case opADR:
 		if i.rt != 31 {
 			v := b.insnPC() + uint64(i.off)
@@ -433,6 +456,13 @@ func (b *builder) insn(i insn) bool {
 				b.a.mrsFPCR(r) // the guest's while translated code runs
 			case sysFPSR:
 				b.a.mrsFPSR(r)
+			case sysCNTFRQ:
+				// The host's counter frequency: the guest's counter
+				// reads are the host's, so a spin loop (procyieldAsm)
+				// counts in the units its own counter gives.
+				b.a.mrsCounter(r, false)
+			case sysCNTVCT:
+				b.a.mrsCounter(r, true)
 			}
 			b.store(i.rt, r)
 		}
@@ -469,12 +499,17 @@ func (b *builder) insn(i insn) bool {
 		b.dcZVA(i)
 	case opExclusive:
 		b.exclusive(i)
+	case opAtomic:
+		b.atomic(i)
+	case opOrdered:
+		b.ordered(i)
 	case opCLREX:
 		b.closeMonitor()
 	case opB:
 		target := b.insnPC() + uint64(i.off)
 		if i.link {
-			b.a.movConst(home[30], b.insnPC()+4)
+			b.a.movConst(t0, b.insnPC()+4)
+			b.setReg(30, t0)
 		}
 		b.jumpTo(target)
 		return true
@@ -508,7 +543,8 @@ func (b *builder) insn(i insn) bool {
 			b.a.ldur(t1, regS, slot(i.rn))
 		}
 		if i.link {
-			b.a.movConst(home[30], b.insnPC()+4)
+			b.a.movConst(t0, b.insnPC()+4)
+			b.setReg(30, t0)
 		}
 		b.toStub(stubDispatch)
 		return true
@@ -1026,6 +1062,117 @@ func (b *builder) status(s uint32, v uint32) {
 func (b *builder) closeMonitor() {
 	b.a.movn(t1, 0)
 	b.a.strImm(3, t1, regS, 8*miscResvAddr)
+}
+
+// atomic emits the LSE read-modify-write atomics (LDADD, LDCLR, LDEOR,
+// LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP) and CAS (the ARMv8.1 LSE
+// atomics): the address, the TLB check of the bytes written (a write
+// check, for the store the atomic makes), then the guest's own
+// instruction on the checked page's host address, in place of the
+// block's step out to kwemu. The guest is aarch64 and so is the host,
+// so the host instruction is the guest's: its operands in home
+// registers (or a scratch loaded from the state), its base t1 (the host
+// address, t0's offset in the checked page added to it). Its acquire
+// and release bits are the guest's, so its ordering is right across the
+// host's threads, which are the guest's CPUs, and against kwemu's
+// atomics (Go's atomics on the same memory).
+//
+// An address not aligned to the access's bytes is Go's (stepExit, CPU.step):
+// the block exits there, and kwemu raises the alignment fault as it
+// would. No operand is carried in the address registers: the operands
+// go through the home registers or the scratch t2, t3, and sp's base
+// is read from the state into t3.
+func (b *builder) atomic(i insn) {
+	k := i.size
+	bytes := int64(1) << k
+	b.addConst(t0, b.load(i.rn, t3), 0)
+	if k > 0 {
+		b.a.andLowBits(t2, t0, k)
+		b.a.cbnz(true, t2, 0)
+		ik := b.k
+		b.later(func(b *builder) { b.stepExit(ik) })
+	}
+	b.tlbCheck(true, bytes)
+	b.a.insertPageOffset(t1, t0)
+	if i.atomicCAS {
+		// CAS Ws, Wt, [Xn]: the old value to Ws (and the compare with
+		// it), Wt stored if they compared equal.
+		s := b.atomicRead(i.rm, t2)
+		t := b.atomicRead(i.rt, t3)
+		b.a.cas(k, i.acquire, i.release, s, t, t1)
+		b.atomicStore(i.rm, s)
+		return
+	}
+	// LDADD Ws, Wt, [Xn] and the other read-modify-write operations
+	// (LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP): the
+	// old value to Wt, Ws the operand applied to the memory.
+	s := b.atomicRead(i.rm, t2)
+	t := b.atomicDest(i.rt, t3)
+	b.a.lse(uint32(i.atomicOpc), k, i.acquire, i.release, s, t, t1)
+	b.atomicStore(i.rt, t)
+}
+
+// ordered emits LDAR (load-acquire) or STLR (store-release), of 1, 2, 4
+// or 8 bytes: the address, the TLB check (a read for LDAR, a write for
+// STLR), and the host's own LDAR or STLR on the checked page's host
+// address (t1, with t0's offset in the page added). The host is arm64,
+// so the instruction is the guest's, with its data register in its home
+// (or a scratch loaded from the state, or stored back), its ordering the
+// guest's across the host's threads (the guest's CPUs). An address not
+// aligned to the bytes is Go's (stepExit, CPU.step): the block exits
+// there, and kwemu raises the alignment fault as it would.
+func (b *builder) ordered(i insn) {
+	k := i.size
+	bytes := int64(1) << k
+	b.addConst(t0, b.load(i.rn, t3), 0)
+	if k > 0 {
+		b.a.andLowBits(t2, t0, k)
+		b.a.cbnz(true, t2, 0)
+		ik := b.k
+		b.later(func(b *builder) { b.stepExit(ik) })
+	}
+	if i.load {
+		b.tlbCheck(false, bytes)
+		b.a.insertPageOffset(t1, t0)
+		t := b.atomicDest(i.rt, t3)
+		b.a.ldar(k, t, t1)
+		b.atomicStore(i.rt, t)
+		return
+	}
+	b.tlbCheck(true, bytes)
+	b.a.insertPageOffset(t1, t0)
+	t := b.atomicRead(i.rt, t3)
+	b.a.stlr(k, t, t1)
+}
+
+// atomicRead gives the host register of guest register g for an atomic
+// reading it: its home, zr for 31, or scratch s loaded from the state.
+func (b *builder) atomicRead(g uint32, s reg) reg {
+	if g == 31 {
+		return zr
+	}
+	if h := home[g]; h != noHome {
+		return h
+	}
+	b.a.ldur(s, regS, slot(g))
+	return s
+}
+
+// atomicDest gives the host register an atomic writes guest register g
+// through: its home, zr for 31, or scratch s (stored by atomicStore).
+func (b *builder) atomicDest(g uint32, s reg) reg {
+	if g == 31 {
+		return zr
+	}
+	return dest(g, s)
+}
+
+// atomicStore writes an atomic's result register back to the state when
+// its guest register has no home.
+func (b *builder) atomicStore(g uint32, r reg) {
+	if g != 31 {
+		b.store(g, r)
+	}
 }
 
 // dcZVA emits DC ZVA: zero the 64 bytes at Xt rounded down to 64.

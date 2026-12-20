@@ -4,7 +4,9 @@ package translate
 //
 // Host registers while translated code runs:
 //
-//	x0-x15, x19-x23, x30  the guest registers of the same numbers
+//	x0-x15, x19-x23       guest registers: 0-15, and 27, 29, 16, 25, 28
+//	                      in 19-23
+//	x30                   the guest's sp
 //	x25 (regS)            the state: S below
 //	x26 (regBudget)       instructions left; translated code returns
 //	                      when it would go negative
@@ -12,7 +14,11 @@ package translate
 //	x18, x28, x29, sp     never touched (the platform register, Go's g,
 //	                      the frame pointer and the goroutine's stack)
 //
-// The other guest registers (x16-x18, x24-x29 and sp) live in the state.
+// The other guest registers (x17, x18, x24, x26, LR and the guest
+// registers Go's code barely uses: x30 is the guest's LR) live in the
+// state. sp is the most used base register of compiled Go code (half its
+// memory accesses), so it has host x30 rather than LR, which is in the
+// state instead; an access through sp is then no state load.
 // The guest's NZCV is the host's.
 //
 // The state, at S:
@@ -54,16 +60,30 @@ const (
 )
 
 // home is the host register of each guest register (0-30, and 31 for
-// sp), or noHome for those that live in the state.
+// sp), or noHome for those that live in the state. The host registers
+// 0-15, 19-23 and 30 hold guest registers. Go's compiled code leans on
+// the registers Go reserves for the assembler's temp, the frame pointer
+// and the goroutine pointer (R27, R29, R28) and on R16, R25; they have
+// homes in host 19-23 (whose guest registers 19-23 Go rarely uses, and
+// which live in the state instead), so that a use of them is a register
+// rather than a state load or store. R14 and R15 keep their homes: they
+// pass arguments and returns, and trading their homes for R17 and R26
+// cost more in hot code than it saved. Host x30 holds sp: [sp, #off]
+// memory operands are the commonest of compiled Go code, while LR (guest
+// 30) is read and written far less often and sits in the state.
 var home = func() (h [32]reg) {
 	for g := range h {
-		switch {
-		case g <= 15, g >= 19 && g <= 23, g == 30:
-			h[g] = reg(g)
-		default:
-			h[g] = noHome
-		}
+		h[g] = noHome
 	}
+	for g := reg(0); g <= 15; g++ {
+		h[g] = g
+	}
+	h[guestSP] = 30
+	h[27] = 19
+	h[29] = 20
+	h[16] = 21
+	h[25] = 22
+	h[28] = 23
 	return h
 }()
 

@@ -85,13 +85,52 @@ func (a *asm) andW(d, n reg, imm uint32) {
 // andRegW emits AND Wd, Wn, Wm.
 func (a *asm) andRegW(d, n, m reg) { a.emit(0x0a000000 | uint32(m)<<16 | uint32(n)<<5 | uint32(d)) }
 
-// ldar emits LDAR Wt or Xt, [Xn].
-func (a *asm) ldar(x bool, t, n reg) {
-	w := uint32(0x88dffc00)
-	if x {
-		w |= 1 << 30
+// lse emits an LSE read-modify-write atomic (opc: 0 LDADD, 1 LDCLR,
+// 2 LDEOR, 3 LDSET, 4 LDSMAX, 5 LDSMIN, 6 LDUMAX, 7 LDUMIN, 8 SWP):
+// the old value at [rn] to rt, rs the operand applied to it; size is
+// log2 of the bytes. acquire and release are the instruction's A and R
+// bits (LDADD, LDCLRA, LDSETL, SWPAL, ...).
+func (a *asm) lse(opc, size uint32, acquire, release bool, rs, rt, rn reg) {
+	w := uint32(0x38200000) | opc<<12 | size<<30 | uint32(rs)<<16 | uint32(rn)<<5 | uint32(rt)
+	if acquire {
+		w |= 1 << 23
 	}
-	a.emit(w | uint32(n)<<5 | uint32(t))
+	if release {
+		w |= 1 << 22
+	}
+	a.emit(w)
+}
+
+// ldadd emits the LSE atomic LDADD (size log2 of the bytes): the old
+// value at [rn] to rt, rs added to it. acquire and release are the
+// instruction's A and R bits (LDADD, LDADDA, LDADDL, LDADDAL).
+func (a *asm) ldadd(size uint32, acquire, release bool, rs, rt, rn reg) {
+	a.lse(0, size, acquire, release, rs, rt, rn)
+}
+
+// cas emits the LSE atomic CAS (size log2 of the bytes, 2 or 3): the
+// old value at [rn] to rs, rt stored there if it compared equal with
+// rs. acquire and release are the instruction's A and R bits (CAS,
+// CASA, CASL, CASAL).
+func (a *asm) cas(size uint32, acquire, release bool, rs, rt, rn reg) {
+	w := uint32(0x08a07c00) | size<<30 | uint32(rs)<<16 | uint32(rn)<<5 | uint32(rt)
+	if acquire {
+		w |= 1 << 22
+	}
+	if release {
+		w |= 1 << 15
+	}
+	a.emit(w)
+}
+
+// ldar emits LDAR (load-acquire) of 1<<size bytes: from [rn] into rt.
+func (a *asm) ldar(size uint32, t, n reg) {
+	a.emit(0x08dffc00 | size<<30 | uint32(n)<<5 | uint32(t))
+}
+
+// stlr emits STLR (store-release) of 1<<size bytes: from t to [rn].
+func (a *asm) stlr(size uint32, t, n reg) {
+	a.emit(0x089ffc00 | size<<30 | uint32(n)<<5 | uint32(t))
 }
 
 // sturW emits STUR Wt, [Xn, #off].
@@ -129,6 +168,9 @@ func (a *asm) adr(d reg, off int) {
 
 // movReg emits MOV Xd, Xm (ORR Xd, XZR, Xm).
 func (a *asm) movReg(d, m reg) { a.emit(0xaa0003e0 | uint32(m)<<16 | uint32(d)) }
+
+// orrReg emits ORR Xd, Xn, Xm.
+func (a *asm) orrReg(d, n, m reg) { a.emit(0xaa000000 | uint32(m)<<16 | uint32(n)<<5 | uint32(d)) }
 
 // ubfx emits UBFX Xd, Xn, #lsb, #width.
 func (a *asm) ubfx(d, n reg, lsb, width uint32) {
@@ -350,6 +392,17 @@ func (a *asm) mrsNZCV(t reg) { a.emit(0xd53b4200 | uint32(t)) }
 
 // msrNZCV emits MSR NZCV, Xt.
 func (a *asm) msrNZCV(t reg) { a.emit(0xd51b4200 | uint32(t)) }
+
+// mrsCounter emits MRS Xt, CNTFRQ_EL0 (virt false) or CNTVCT_EL0 (true):
+// the host's counter frequency or virtual counter, which user space may
+// read at EL0 on both the guest and the host.
+func (a *asm) mrsCounter(t reg, virt bool) {
+	w := uint32(0xd53be000)
+	if virt {
+		w |= 0x40
+	}
+	a.emit(w | uint32(t))
+}
 
 // patch sets the offset of the branch at word i to the word at target.
 func (a *asm) patch(i, target int) {

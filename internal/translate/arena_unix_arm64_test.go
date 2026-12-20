@@ -30,7 +30,7 @@ func TestCloseReleasesTheCode(t *testing.T) {
 // Translated code is never writable outside the translator's writes: a
 // store into the stubs, or into code just written, faults.
 func TestCodeIsNotWritable(t *testing.T) {
-	a, err := newArena()
+	a, err := newArena(false)
 	if err != nil {
 		t.Skip(err)
 	}

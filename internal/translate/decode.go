@@ -21,13 +21,16 @@ const (
 	opTB                  // TBZ / TBNZ
 	opBR                  // BR / BLR / RET
 	opSVC                 // SVC: a system call event
-	opNOP                 // hints, DMB, DSB, ISB, PRFM
+	opNOP                 // hints, PRFM
+	opBarrier             // DSB, DMB, ISB: the same barrier on the host
 	opLoadStore           // general-register loads and stores
-	opMRS                 // MRS Xt, TPIDR_EL0 / NZCV / a constant register
+	opMRS                 // MRS Xt, TPIDR_EL0 / NZCV / a constant register / the counter
 	opMSR                 // MSR TPIDR_EL0 / NZCV, Xt
 	opDCZVA               // DC ZVA, Xt: zero 64 bytes
 	opExclusive           // LDXR, LDAXR, STXR, STLXR, and their pairs (rm: the status register)
 	opCLREX               // CLREX: close the exclusive monitor
+	opAtomic              // LSE read-modify-write (LDADD..SWP) and CAS (rm: Rs, the addend, Ws or bit mask; rt: Wt; rn: base)
+	opOrdered             // LDAR, LDARB, LDARH, STLR, STLRB, STLRH (load: LDAR; rt: data; rn: base)
 )
 
 // field is a register field of a copied instruction.
@@ -77,6 +80,15 @@ type insn struct {
 	// 64 bits of Vd with the upper 64 zero (kwemu's setVd: scalar DUP and
 	// scalar ADDP).
 	zeroUpper bool
+	// opAtomic: CAS (compare and store Wt if equal with Ws, the old value
+	// to Ws) rather than the LSE read-modify-write operations (the old
+	// value to Wt, Rs the operand); atomicOpc is the operation: 0 LDADD,
+	// 1 LDCLR, 2 LDEOR, 3 LDSET, 4 LDSMAX, 5 LDSMIN, 6 LDUMAX, 7 LDUMIN,
+	// 8 SWP; the instruction's acquire and release bits (A, R).
+	atomicCAS bool
+	atomicOpc uint8
+	acquire   bool
+	release   bool
 
 	// opCopy: the register fields.
 	fields []field
@@ -123,9 +135,11 @@ type sysReg uint8
 const (
 	sysTPIDR sysReg = iota + 1
 	sysNZCV
-	sysConst // a register kwemu gives a fixed value (CTR_EL0, DCZID_EL0)
-	sysFPCR  // FPCR, in struct kw_regs
-	sysFPSR  // FPSR, in struct kw_regs
+	sysConst  // a register kwemu gives a fixed value (CTR_EL0, DCZID_EL0)
+	sysFPCR   // FPCR, in struct kw_regs
+	sysFPSR   // FPSR, in struct kw_regs
+	sysCNTFRQ // CNTFRQ_EL0: the counter frequency, read from the host's
+	sysCNTVCT // CNTVCT_EL0: the virtual counter, read from the host's
 )
 
 // Values kwemu gives EL0 (src/a64/branch.zig).
@@ -542,8 +556,8 @@ func decodeSystem(i *insn) {
 		switch {
 		case crn == 2: // hints: all NOPs for the guest
 			i.op = opNOP
-		case crn == 3 && (op2 == 4 || op2 == 5 || op2 == 6): // DSB, DMB, ISB (one CPU)
-			i.op = opNOP
+		case crn == 3 && (op2 == 4 || op2 == 5 || op2 == 6): // DSB, DMB, ISB
+			i.op = opBarrier
 		case crn == 3 && op2 == 2: // CLREX
 			i.op = opCLREX
 		}
@@ -567,6 +581,10 @@ func decodeSystem(i *insn) {
 			r, i.constVal = sysConst, kwemuCTR
 		case l == 1 && op1 == 3 && crn == 0 && crm == 0 && op2 == 7:
 			r, i.constVal = sysConst, kwemuDCZID
+		case l == 1 && op1 == 3 && crn == 14 && crm == 0 && op2 == 0:
+			r = sysCNTFRQ
+		case l == 1 && op1 == 3 && crn == 14 && crm == 0 && op2 == 2:
+			r = sysCNTVCT
 		default:
 			return
 		}
@@ -585,13 +603,50 @@ func decodeLoadStore(i *insn) {
 	switch {
 	case w&0xbe000000 == 0x0c000000: // AdvSIMD structure loads and stores
 		decodeSIMDStruct(i)
+	case w&0x3f200c00 == 0x38200000 && bits(w, 15, 12) <= 8: // LSE read-modify-write: LDADD..SWP
+		// size 111000 A R 1 Rs opc 00 Rn Rt: LDADD, LDCLR, LDEOR, LDSET,
+		// LDSMAX, LDSMIN, LDUMAX, LDUMIN and SWP (opc 0..8). The rest of
+		// the opc space (the unallocated encodings) and STADD, which is
+		// a plain store with a status (not a read-modify-write), stay
+		// with kwemu.
+		i.op = opAtomic
+		i.atomicOpc = uint8(bits(w, 15, 12))
+		i.size = bits(w, 31, 30)
+		i.acquire = bits(w, 23, 23) == 1
+		i.release = bits(w, 22, 22) == 1
+		i.rm = bits(w, 20, 16)
+		i.rn = bits(w, 9, 5)
+		i.rt = bits(w, 4, 0)
+	case w&0x3fa07c00 == 0x08a07c00 && bits(w, 31, 30) >= 2: // LSE CAS (W or X; CASP is size 00/01)
+		// size 001000 1 A 1 Rs R 11111 Rn Rt
+		i.op = opAtomic
+		i.atomicCAS = true
+		i.size = bits(w, 31, 30)
+		i.acquire = bits(w, 22, 22) == 1
+		i.release = bits(w, 15, 15) == 1
+		i.rm = bits(w, 20, 16)
+		i.rn = bits(w, 9, 5)
+		i.rt = bits(w, 4, 0)
 	case w&0x3f000000 == 0x08000000: // load/store exclusive, ordered
 		// LDXR, LDAXR, STXR, STLXR (o2 = 0, o1 = 0) and LDXP, LDAXP,
 		// STXP, STLXP (o1 = 1, a W or X pair), with Rt2 (where there is
 		// none) and a load's Rs 11111, as kwemu requires. LDAR, STLR, CAS
 		// and CASP are kwemu's: they leave the monitor alone.
+		//
+		// LDAR, LDARB, LDARH, STLR, STLRB, STLRH (o2 = 1, o1 = 0, Rs
+		// 11111, o0 = 1, Rt2 11111): the ordered loads and stores, of
+		// any size, are translated natively (opOrdered). CAS and CASP,
+		// and the other o2 = 1 encodings, stay kwemu's.
 		o2, l, o1 := bits(w, 23, 23), bits(w, 22, 22), bits(w, 21, 21)
 		size, rs, rt2 := bits(w, 31, 30), bits(w, 20, 16), bits(w, 14, 10)
+		if o2 == 1 && o1 == 0 && rs == 31 && bits(w, 15, 15) == 1 && rt2 == 31 {
+			i.op = opOrdered
+			i.load = l == 1
+			i.size = size
+			i.rn = bits(w, 9, 5)
+			i.rt = bits(w, 4, 0)
+			return
+		}
 		if o2 != 0 || o1 == 1 && size < 2 || o1 == 0 && rt2 != 31 || l == 1 && rs != 31 {
 			return
 		}

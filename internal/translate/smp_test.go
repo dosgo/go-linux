@@ -154,6 +154,6 @@ func TestSharedVerifierRequiresEntryPoll(t *testing.T) {
 	}
 	tr.words[pollReturnWord-2] = word(func(a *asm) { a.adr(t1, 3) })
 	if err := verifyMode(va, tr, len(tr.links), false, true); err == nil {
-		t.Fatal("a shared poll with a shifted return address was accepted")
+		t.Fatal("a shared poll with a corrupted word was accepted")
 	}
 }

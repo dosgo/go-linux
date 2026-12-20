@@ -13,7 +13,7 @@ func TestOnlyTheWritingThreadMayWrite(t *testing.T) {
 	if !perThread {
 		t.Skip("threads cannot switch MAP_JIT memory here")
 	}
-	a, err := newArena()
+	a, err := newArena(false)
 	if err != nil {
 		t.Skip(err)
 	}
