@@ -1,9 +1,7 @@
 package translate
 
 import (
-	"cmp"
 	"fmt"
-	"slices"
 	"sync"
 )
 
@@ -258,6 +256,11 @@ type verifier struct {
 	flat   []int
 	color  []uint8
 	stack  []frame
+	// per word: the instruction of its access site (-1 none), how many
+	// words branch to it (distinct), and that word when there is one.
+	siteOf  []int8
+	predCnt []int16
+	predOne []int16
 }
 
 // frame is the depth-first search's frame in cycles.
@@ -465,6 +468,37 @@ func (v *verifier) cycles() error {
 			}
 		}
 	}
+	// Predecessors: for each word, how many distinct words branch to it
+	// and which when one, for onlyFrom and exitFrom.
+	v.predCnt = grow(v.predCnt, n)
+	v.predOne = grow(v.predOne, n)
+	for k := range v.predCnt {
+		v.predCnt[k] = 0
+		v.predOne[k] = -1
+	}
+	for j, ts := range v.succ {
+		for k, t := range ts {
+			if t < 0 || t >= n {
+				continue
+			}
+			dup := false
+			for _, u := range ts[:k] {
+				if u == t {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if v.predCnt[t] == 0 {
+				v.predOne[t] = int16(j)
+			} else {
+				v.predOne[t] = -1
+			}
+			v.predCnt[t]++
+		}
+	}
 	const (
 		white = iota
 		grey
@@ -539,13 +573,24 @@ func (v *verifier) sites() error {
 	if v.t.metered && meters != v.t.n {
 		return v.fail(-1, "%d meters for %d instructions", meters, v.t.n)
 	}
+	v.siteOf = grow(v.siteOf, len(v.words))
+	for i := range v.siteOf {
+		v.siteOf[i] = -1
+	}
+	for _, x := range s {
+		if w := int(x >> 8); w < len(v.words) {
+			v.siteOf[w] = int8(x & 0xff)
+		}
+	}
 	return nil
 }
 
-// siteInstr is the instruction of site w (isSite).
+// siteInstr is the instruction of site w (isSite), or -1.
 func (v *verifier) siteInstr(w int) int {
-	k, _ := slices.BinarySearchFunc(v.t.sites, w, func(s uint32, w int) int { return cmp.Compare(int(s>>8), w) })
-	return int(v.t.sites[k] & 0xff)
+	if w < 0 || w >= len(v.siteOf) {
+		return -1
+	}
+	return int(v.siteOf[w])
 }
 
 // wMeter is a metered block's charge of an instruction (translate.go,
@@ -569,33 +614,29 @@ func (v *verifier) exitFrom(i, target int) (int, bool) {
 	if t, ok := v.adrTarget(i-1, t1); !ok || t != target {
 		return -1, false
 	}
-	from := -1
-	for j, ts := range v.succ {
-		if slices.Contains(ts, i-1) {
-			if from >= 0 {
-				return -1, false
-			}
-			from = j
-		}
+	if v.predCnt[i-1] != 1 {
+		return -1, false
 	}
+	from := int(v.predOne[i-1])
 	return from, from >= 0 && from+1 != i-1
 }
 
 // onlyFrom reports whether word w is reached from word from only.
 func (v *verifier) onlyFrom(w, from int) bool {
-	for j, ts := range v.succ {
-		if j != from && slices.Contains(ts, w) {
-			return false
-		}
+	if w < 0 || w >= len(v.predCnt) {
+		return true
 	}
-	return true
+	c := v.predCnt[w]
+	if c == 0 {
+		return true
+	}
+	return c == 1 && int(v.predOne[w]) == from
 }
 
 // isSite reports whether word w is an access sites lists (in the
 // order of their words).
 func (v *verifier) isSite(w int) bool {
-	_, ok := slices.BinarySearchFunc(v.t.sites, w, func(s uint32, w int) int { return cmp.Compare(int(s>>8), w) })
-	return ok
+	return w >= 0 && w < len(v.siteOf) && v.siteOf[w] >= 0
 }
 
 // adrTarget is the word an ADR of register d at word i points to.
