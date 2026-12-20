@@ -56,3 +56,31 @@ iloop:
 	WORD	$0xd5033b9f // DSB ISH
 	WORD	$0xd5033fdf // ISB
 	RET
+
+// func syncCode2(write, exec uintptr, n uintptr)
+//
+// Like syncCode for code reached through two mappings of the same pages:
+// cleans the data cache over the writable alias and invalidates the
+// instruction cache over the executable one.
+TEXT ·syncCode2(SB), NOSPLIT, $0-24
+	MOVD	write+0(FP), R0
+	MOVD	exec+8(FP), R1
+	MOVD	n+16(FP), R2
+	ADD	R0, R2, R6
+	BIC	$15, R0, R5
+dloop2:
+	WORD	$0xd50b7b25 // DC CVAU, X5
+	ADD	$16, R5, R5
+	CMP	R6, R5
+	BLO	dloop2
+	WORD	$0xd5033b9f // DSB ISH
+	ADD	R1, R2, R6
+	BIC	$15, R1, R5
+iloop2:
+	WORD	$0xd50b7525 // IC IVAU, X5
+	ADD	$16, R5, R5
+	CMP	R6, R5
+	BLO	iloop2
+	WORD	$0xd5033b9f // DSB ISH
+	WORD	$0xd5033fdf // ISB
+	RET

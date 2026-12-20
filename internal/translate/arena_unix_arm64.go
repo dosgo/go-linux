@@ -12,6 +12,7 @@ import (
 func enter(entry, target, s uintptr, budget int64) int64
 func enterSync(entry, target, s uintptr, budget int64) int64
 func syncCode(start, end uintptr)
+func syncCode2(write, exec, n uintptr)
 
 // arenaSize is the address space reserved for translated code: every
 // branch from a block to a stub must reach it (B: +-128 MiB).
@@ -25,7 +26,8 @@ const arenaSize = 64 << 20
 // macOS where threads switch MAP_JIT memory, the arena, for the
 // translator's thread alone.
 type arena struct {
-	mem   []byte
+	mem   []byte // executable mapping
+	wmem  []byte // writable mapping of the same pages (nil: writable by mprotect)
 	base  uintptr
 	used  int
 	stubs [numStubs]uintptr
@@ -39,14 +41,14 @@ type arena struct {
 }
 
 func newArena(shared bool) (*arena, error) {
-	mem, err := reserveCode()
+	mem, wmem, err := reserveCode()
 	if err != nil {
 		return nil, fmt.Errorf("translate: reserving code memory: %w", err)
 	}
-	a := &arena{mem: mem, base: uintptr(unsafe.Pointer(unsafe.SliceData(mem)))}
+	a := &arena{mem: mem, wmem: wmem, base: uintptr(unsafe.Pointer(unsafe.SliceData(mem)))}
 	stubs, entry, offs := stubCode(shared)
 	if err := a.write(0, stubs); err != nil {
-		syscall.Munmap(mem) //nolint:errcheck // the error above is the one to report
+		_ = a.release()
 		return nil, err
 	}
 	a.entry = a.base + uintptr(4*entry)
@@ -90,6 +92,14 @@ func (a *arena) reset() { a.used = a.start }
 // write puts words at byte offset off, through a writable window over
 // the pages they cover, closed again whatever happens meanwhile.
 func (a *arena) write(off int, words []uint32) (err error) {
+	if a.wmem != nil {
+		for i, w := range words {
+			binary.LittleEndian.PutUint32(a.wmem[off+4*i:], w)
+		}
+		syncCode2(uintptr(unsafe.Pointer(&a.wmem[off])), a.base+uintptr(off), uintptr(4*len(words)))
+		a.fresh = true
+		return nil
+	}
 	page := syscall.Getpagesize()
 	lo := off &^ (page - 1)
 	hi := (off + 4*len(words) + page - 1) &^ (page - 1)
@@ -161,6 +171,12 @@ func (a *arena) release() error {
 	}
 	err := syscall.Munmap(a.mem)
 	a.mem = nil
+	if a.wmem != nil {
+		if e := syscall.Munmap(a.wmem); err == nil {
+			err = e
+		}
+		a.wmem = nil
+	}
 	if a.state != nil {
 		if e := syscall.Munmap(a.state); err == nil {
 			err = e

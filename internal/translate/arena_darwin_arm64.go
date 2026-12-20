@@ -20,11 +20,13 @@ var perThread = jitWriteProtectSupported()
 // reserveCode reserves the arena's address space: as MAP_JIT memory, which
 // a thread may execute and not write until writable lets it, if
 // perThread.
-func reserveCode() ([]byte, error) {
+func reserveCode() (exec, write []byte, err error) {
 	if !perThread {
-		return reserveProtected()
+		exec, err = reserveProtected()
+		return exec, nil, err
 	}
-	return syscall.Mmap(-1, 0, arenaSize, syscall.PROT_READ|syscall.PROT_WRITE|syscall.PROT_EXEC, syscall.MAP_PRIVATE|syscall.MAP_ANON|mapJIT)
+	exec, err = syscall.Mmap(-1, 0, arenaSize, syscall.PROT_READ|syscall.PROT_WRITE|syscall.PROT_EXEC, syscall.MAP_PRIVATE|syscall.MAP_ANON|mapJIT)
+	return exec, nil, err
 }
 
 // writable lets the calling thread write the arena, and not execute it,
