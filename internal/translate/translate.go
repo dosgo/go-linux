@@ -3,6 +3,7 @@ package translate
 import (
 	"fmt"
 	mathbits "math/bits"
+	"sync"
 )
 
 // Translation of one block of guest code into host code.
@@ -152,8 +153,21 @@ func translateMetered(pc uint64, insns []uint32) translation {
 	return translate(pc, insns, true, false, nil)
 }
 
+// insnPool reuses the decoded instructions of a translation: the slice
+// is large (an insn per guest instruction) and a translation happens
+// many times a second on each CPU.
+var insnPool = sync.Pool{New: func() any {
+	s := make([]insn, 0, 32)
+	return &s
+}}
+
 func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc uint64) bool) translation {
-	var ds []insn
+	isp := insnPool.Get().(*[]insn)
+	ds := (*isp)[:0]
+	defer func() {
+		*isp = ds[:0]
+		insnPool.Put(isp)
+	}()
 	for _, w := range insns {
 		if len(ds) > 0 && start != nil && start(pc+4*uint64(len(ds))) {
 			break
@@ -170,7 +184,17 @@ func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc ui
 	if len(ds) == 0 {
 		return translation{}
 	}
-	b := &builder{pc: pc, n: len(ds), metered: metered, shared: shared}
+	b := &builder{
+		a:       asm{w: make([]uint32, 0, 64)},
+		refs:    make([]stubRef, 0, 4),
+		cold:    make([]coldCode, 0, 4),
+		sites:   make([]uint32, 0, 4),
+		links:   make([]linkRef, 0, 2),
+		pc:      pc,
+		n:       len(ds),
+		metered: metered,
+		shared:  shared,
+	}
 	b.prologue()
 	if shared {
 		// The entry poll: the interrupt word and the code epoch, both

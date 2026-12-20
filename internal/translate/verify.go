@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"sync"
 )
 
 // verify proves, on the host code of a block, what state.go and
@@ -70,14 +71,21 @@ func verifyAs(pc uint64, t translation, links int, metered bool) error {
 }
 
 func verifyMode(pc uint64, t translation, links int, metered, shared bool) error {
-	v := &verifier{pc: pc, t: t, words: t.words, links: links}
+	v := verifierPool.Get().(*verifier)
+	v.links, v.pc, v.t, v.words = links, pc, t, t.words
+	v.edges = v.edges[:0]
+	var err error
 	if t.shared != shared {
-		return v.fail(-1, "a translation with the wrong polling mode")
+		err = v.fail(-1, "a translation with the wrong polling mode")
+	} else if t.metered != metered {
+		err = v.fail(-1, "a translation that is not as metered as it runs")
+	} else {
+		err = v.run()
 	}
-	if t.metered != metered {
-		return v.fail(-1, "a translation that is not as metered as it runs")
-	}
-	return v.run()
+	v.t = translation{}
+	v.words = nil
+	verifierPool.Put(v)
+	return err
 }
 
 // kind is what a general register holds.
@@ -244,7 +252,29 @@ type verifier struct {
 	has   []bool  // in holds some path's registers
 	succ  [][]int // where control goes after each word
 	edges []edge  // step's result, reused
+	// scratch, kept across verifications (verifierPool):
+	queued []bool
+	work   []int
+	flat   []int
+	color  []uint8
+	stack  []frame
 }
+
+// frame is the depth-first search's frame in cycles.
+type frame struct{ i, next int }
+
+// grow returns s with length n, allocating only when its capacity is short.
+func grow[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
+}
+
+// verifierPool keeps the verifiers' scratch slices from one verification
+// to the next: a translation happens many times a second from each CPU,
+// and the slices are large (a regs per word).
+var verifierPool = sync.Pool{New: func() any { return new(verifier) }}
 
 func (v *verifier) fail(i int, format string, args ...any) error {
 	w := uint32(0)
@@ -278,7 +308,7 @@ func (v *verifier) run() error {
 	if n < 3 {
 		return v.fail(-1, "no prologue")
 	}
-	v.stub = make([]int8, n)
+	v.stub = grow(v.stub, n)
 	for i := range v.stub {
 		v.stub[i] = -1
 	}
@@ -298,18 +328,22 @@ func (v *verifier) run() error {
 		return err
 	}
 	// Forward data flow from word 0.
-	v.in = make([]regs, n)
-	v.has = make([]bool, n)
+	v.in = grow(v.in, n)
+	v.has = grow(v.has, n)
+	v.queued = grow(v.queued, n)
+	clear(v.has)
+	clear(v.queued)
 	for k := range v.in[0].s {
 		v.in[0].s[k] = unknown
 	}
 	v.has[0] = true
-	work := []int{0}
-	queued := make([]bool, n)
+	work := append(v.work[:0], 0)
+	queued := v.queued
 	queued[0] = true
 	for len(work) > 0 {
 		i := work[len(work)-1]
 		work = work[:len(work)-1]
+		v.work = work
 		queued[i] = false
 		outs, err := v.step(i, v.in[i])
 		if err != nil {
@@ -414,9 +448,10 @@ var sharedPollPrefix = func() [7]uint32 {
 func (v *verifier) cycles() error {
 	n := len(v.words)
 	// A word has at most two successors: two words of flat each.
-	v.succ = make([][]int, n)
-	succ := make([][]int, n)
-	flat := make([]int, 4*n)
+	v.succ = grow(v.succ, n)
+	succ := v.succ
+	flat := grow(v.flat, 4*n)
+	v.flat = flat
 	for i := range v.words {
 		ts, err := v.targets(i, flat[2*i:2*i:2*i+2])
 		if err != nil {
@@ -435,10 +470,11 @@ func (v *verifier) cycles() error {
 		grey
 		black
 	)
-	color := make([]uint8, n)
+	color := grow(v.color, n)
+	clear(color)
+	v.color = color
 	// An iterative depth-first search: a stack of (word, next successor).
-	type frame struct{ i, next int }
-	var stack []frame
+	stack := v.stack[:0]
 	for root := range n {
 		if color[root] != white {
 			continue
@@ -456,6 +492,7 @@ func (v *verifier) cycles() error {
 			f.next++
 			switch color[s] {
 			case grey:
+				v.stack = stack
 				return v.fail(f.i, "a cycle that does not pass the charge of the budget")
 			case white:
 				color[s] = grey
@@ -463,6 +500,7 @@ func (v *verifier) cycles() error {
 			}
 		}
 	}
+	v.stack = stack
 	return nil
 }
 

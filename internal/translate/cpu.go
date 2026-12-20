@@ -1119,7 +1119,8 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 	}
 	off := pc & 0xfff
 	n := min((pageSize-off)/4, maxBlock)
-	words := make([]uint32, n)
+	var wbuf [maxBlock]uint32
+	words := wbuf[:n]
 	for k := range words {
 		words[k] = c.translationWord(lin + off + 4*uint64(k))
 	}
