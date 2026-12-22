@@ -16,7 +16,7 @@ const maxGuestCPUs = 1
 func instantiateBundle(k *Kernel, size uint64) (*base.Module, error) {
 	mod := linuxwasm2go.NewWithWASIReserve(k.wasi, env{}, &devices{k: k}, int(size))
 	mod.MaxMem = size
-	if grow := (size - linuxwasm2go.InitialMemoryBytes) / pageSize; linuxwasm2go.GrowMemory(mod, int32(grow)) < 0 {
+	if grow := (size - linuxwasm2go.InitialMemoryBytes) / pageSize; linuxwasm2go.GrowMemory(mod, int64(grow)) < 0 {
 		linuxwasm2go.ReleaseMemory(mod)
 		return nil, fmt.Errorf("kernel: cannot give the guest %d bytes of memory", size)
 	}
