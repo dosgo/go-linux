@@ -65,17 +65,15 @@ func verify(pc uint64, t translation, links int) error {
 // Run's accounting of its exits follows the CPU's record, so the
 // translation must be what the record says.
 func verifyAs(pc uint64, t translation, links int, metered bool) error {
-	return verifyMode(pc, t, links, metered, t.shared)
+	return verifyMode(pc, t, links, metered)
 }
 
-func verifyMode(pc uint64, t translation, links int, metered, shared bool) error {
+func verifyMode(pc uint64, t translation, links int, metered bool) error {
 	v := verifierPool.Get().(*verifier)
 	v.links, v.pc, v.t, v.words = links, pc, t, t.words
 	v.edges = v.edges[:0]
 	var err error
-	if t.shared != shared {
-		err = v.fail(-1, "a translation with the wrong polling mode")
-	} else if t.metered != metered {
+	if t.metered != metered {
 		err = v.fail(-1, "a translation that is not as metered as it runs")
 	} else {
 		err = v.run()
@@ -392,59 +390,8 @@ func (v *verifier) prologue() error {
 	if a, ok := v.adrTarget(t, t1); t <= 2 || t+1 >= len(w) || !ok || a != 0 || int(v.stub[t+1]) != stubBudget {
 		return v.fail(1, "the test of the budget does not branch to the budget's exit")
 	}
-	if v.t.shared {
-		// Words 2-8 are the inline entry poll (translate.go, translate):
-		// the interrupt word and the code epoch acquire-loaded and OR'd;
-		// word 9 is its CBNZ to the out-of-line exit; the exit sets x17
-		// to the block's start (word 0) and x16 to exitPoll and branches
-		// to the exit stub.
-		if len(w) <= pollReturnWord {
-			return v.fail(1, "a shared block too short for its entry poll")
-		}
-		for k, want := range sharedPollPrefix {
-			if w[2+k] != want {
-				return v.fail(2+k, "a shared block without its entry poll")
-			}
-		}
-		cw := w[pollReturnWord-1]
-		if cw&0xff000000 != 0xb5000000 || cw&31 != uint32(t0) {
-			return v.fail(pollReturnWord-1, "the poll's test is not CBNZ Xt0")
-		}
-		t := pollReturnWord - 1 + int(sext(uint64(bits(cw, 23, 5)), 19))
-		if t <= pollReturnWord || t+2 >= len(w) {
-			return v.fail(pollReturnWord-1, "the poll's branch does not go to its exit out of line")
-		}
-		if a, ok := v.adrTarget(t, t1); !ok || a != 0 {
-			return v.fail(t, "the poll's exit without the block's start")
-		}
-		if w[t+1]&0xff80001f != 0xd2800000|uint32(t0) || bits(w[t+1], 20, 5) != exitPoll {
-			return v.fail(t+1, "the poll's exit without exitPoll as its reason")
-		}
-		if w[t+2]&0xfc000000 != 0x14000000 || int(v.stub[t+2]) != stubExit {
-			return v.fail(t+2, "the poll's exit without a branch to the exit stub")
-		}
-	}
 	return nil
 }
-
-// sharedPollPrefix are the inline entry poll's first words, words 2-8
-// of a shared block (translate.go, translate).
-var sharedPollPrefix = func() [7]uint32 {
-	var a asm
-	a.ldrImm(3, t0, regS, 8*miscIRQ)
-	a.ldrImm(3, t3, regS, 8*miscCodeEpochPtr)
-	a.ldar(2, t0, t0)
-	a.ldar(3, t3, t3)
-	a.ldrImm(3, t2, regS, 8*miscCodeEpochSeen)
-	a.eorLSR(t3, t3, t2, 0)
-	a.orrReg(t0, t0, t3)
-	if len(a.w) != 7 {
-		panic("translate: shared poll prefix is not 7 words")
-	}
-	var out [7]uint32
-	copy(out[:], a.w)
-	return out
-}()
 
 // cycles checks that every cycle passes word 0: with the edges into
 // word 0 left out, the control flow has none.
@@ -676,11 +623,6 @@ func (v *verifier) targets(i int, buf []int) ([]int, error) {
 	case w&0xfc000000 == 0x14000000: // B
 		switch int(v.stub[i]) {
 		case -1:
-		case stubPoll:
-			if !v.t.shared || i != pollReturnWord-1 {
-				return nil, v.fail(i, "a shared poll outside the block entry")
-			}
-			return next(buf)
 		case stubFPLoad:
 			// Returns to where x17 points: the ADR right before it.
 			t, ok := v.adrTarget(i-1, t1)
@@ -743,34 +685,13 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 	isGuest := func(g uint32) bool { return g == 31 || r.get(uint32(g)).k == kGuest }
 	writable := func(g uint32) bool { return isHome(g) || isScratch(g) }
 
-	// The inline entry poll of a shared block (words 2-9, checked whole
-	// in prologue): trusted fixed code that reads the interrupt word and
-	// the code epoch and clobbers x16, x24 and x27; its CBNZ branches
-	// to the exit out of line.
-	if v.t.shared && i >= 2 && i < pollReturnWord {
-		r.set(uint32(t0), unknown)
-		r.set(uint32(t2), unknown)
-		r.set(uint32(t3), unknown)
-		return all(r), nil
-	}
-
 	// Branches.
 	switch {
 	case w&0xfc000000 == 0x14000000: // B
 		switch stub := int(v.stub[i]); stub {
 		case -1:
 		case stubExit, stubDispatch:
-			// They read x17 as a guest pc; exit also x16, a reason. A
-			// shared block's inline poll exits with exitPoll, x17 its
-			// start (word 0), before any instruction ran.
-			if stub == stubExit {
-				if x := r.get(uint32(t0)); x.k == kGuest && x.known && x.cval == exitPoll {
-					if p := r.get(uint32(t1)); p.k != kCode || p.ver != 0 || r.refunded != 0 {
-						return nil, v.fail(i, "a poll exit not at the block's start with its charge")
-					}
-					return nil, nil
-				}
-			}
+			// They read x17 as a guest pc; exit also x16, a reason.
 			if r.get(uint32(t1)).k != kGuest {
 				return nil, v.fail(i, "a branch to a stub with a pc that is no guest value")
 			}
@@ -821,14 +742,6 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 				return nil, v.fail(i, "a step's exit after refunds of as much as its instruction's place")
 			}
 			return nil, nil
-		case stubPoll:
-			x := r.get(uint32(t1))
-			if x.k != kCode || int(x.ver) != pollReturnWord || r.refunded != 0 {
-				return nil, v.fail(i, "a shared poll without the block entry's return address and charge")
-			}
-			r.set(uint32(t0), unknown)
-			r.set(uint32(t2), unknown)
-			return all(r), nil
 		case stubFPLoad:
 			// It returns to x17 (the ADR right before, whose target
 			// targets gave as this word's successor) with the guest's

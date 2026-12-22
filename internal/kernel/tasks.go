@@ -4,14 +4,17 @@ import (
 	"fmt"
 	"iter"
 	"runtime/debug"
-	"sync"
 
 	"github.com/goccy/linuxwasm2go"
 	"github.com/goccy/linuxwasm2go/base"
 )
 
-// tasks runs the kernel stacks owned by one CPU. Its wasm_switch_to
-// import switches between them, running one stack at a time.
+// tasks runs the kernel tasks of one CPU, each on a stack of its own.
+// A CPU switches tasks only through the wasm_switch_to import, so
+// exactly one of its stacks runs kernel code at any time. A stack stays
+// with the CPU that started it: the kernel moves a task to another CPU
+// only where it can start the task on a fresh stack there, and then tells
+// the CPU that holds the old stack to drop it (wasm_stack_drop).
 //
 // Each stack is a coroutine (iter.Pull) of one goroutine, run: a task
 // that switches yields to run, naming the task to go on, and run
@@ -29,9 +32,6 @@ type tasks struct {
 	parked  map[int64]*stack
 	current *stack
 	from    int64
-	// running counts the goroutines that may still run or resume guest
-	// code; Close waits for it.
-	running sync.WaitGroup
 }
 
 // stack is one kernel stack: a coroutine that runs the kernel's code
@@ -91,14 +91,26 @@ func (t *tasks) newStack(fn func()) *stack {
 	return s
 }
 
-// spawn runs fn as the kernel's first stack, and after it every stack
-// the kernel switches to, on a new goroutine, until the kernel ends.
+// spawn runs fn as the CPU's first stack, and after it every stack the
+// CPU switches to, on a new goroutine, until the kernel ends.
 func (t *tasks) spawn(fn func()) {
-	t.running.Add(1)
+	t.k.running.Add(1)
 	go func() {
-		defer t.running.Done()
+		defer t.k.running.Done()
 		t.run(t.newStack(fn))
 	}()
+}
+
+// drop unwinds the parked stack of task, which the kernel has started
+// afresh on another CPU: it never runs here again, and a later switch to
+// task (or to a new task at its address) does not find it. A task with
+// no stack here has nothing to drop. It runs on the CPU's current stack,
+// which unwinds the other one as run does (a coroutine may stop another).
+func (t *tasks) drop(task int64) {
+	if s, ok := t.parked[task]; ok {
+		delete(t.parked, task)
+		s.drop()
+	}
 }
 
 // run gives the CPU to one stack after another, as the stacks ask.
@@ -129,7 +141,10 @@ func (t *tasks) run(first *stack) {
 		if sw.isNew {
 			// A task that restarts on a fresh stack leaves its old one
 			// behind.
-			t.dropTask(sw.next)
+			if old, ok := t.parked[sw.next]; ok {
+				delete(t.parked, sw.next)
+				old.drop()
+			}
 			s = t.newStack(func() {
 				linuxwasm2go.RetFromFork(sw.m, sw.prev, sw.next)
 				panic("task returned from ret_from_fork")
@@ -144,14 +159,6 @@ func (t *tasks) run(first *stack) {
 			s = next
 		}
 		t.from = sw.prev
-	}
-}
-
-// dropTask handles the old stack of a task that resumed on another CPU.
-func (t *tasks) dropTask(task int64) {
-	if old, ok := t.parked[task]; ok {
-		delete(t.parked, task)
-		old.drop()
 	}
 }
 

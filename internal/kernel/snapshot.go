@@ -37,6 +37,9 @@ type Snapshot struct {
 	Kernel string
 	// MemoryBytes is the size of the guest's memory.
 	MemoryBytes uint64
+	// CPUs is how many CPUs the kernel had. A restore has as many: the
+	// kernel starts each one again, to run its saved idle task on.
+	CPUs int
 	// Pages are the parts of the memory that are not zero, in
 	// ascending order, each a whole number of guest pages.
 	Pages []PageRun
@@ -109,9 +112,6 @@ type snapshotOutcome struct {
 // file cache, so the snapshot does not hold what the disks hold; the
 // guest reads those files again when it next needs them.
 func (k *Kernel) Snapshot(ctx context.Context) (*Snapshot, error) {
-	if maxGuestCPUs > 1 {
-		return nil, errors.New("kernel: snapshots are unavailable in the experimental SMP build")
-	}
 	req := &snapshotRequest{done: make(chan snapshotOutcome, 1)}
 	// One request waits at a time: the next caller waits here for the
 	// kernel to take it.
@@ -159,6 +159,7 @@ func (k *Kernel) withdraw(req *snapshotRequest) {
 // least significant first, for the first freeBits pages: a set bit is a
 // page the kernel has free, whose content nothing reads.
 func (d *devices) Wasm_snapshot_point(m *base.Module, result int32, blocker, freeMap, freeBits int64) int32 {
+	d.cpu0Only("wasm_snapshot_point")
 	k := d.k
 	var req *snapshotRequest
 	select {
@@ -188,6 +189,7 @@ func (d *devices) Wasm_snapshot_point(m *base.Module, result int32, blocker, fre
 	snap := &Snapshot{
 		Kernel:      linuxwasm2go.KernelDigest,
 		MemoryBytes: uint64(len(mem)),
+		CPUs:        len(k.cpus),
 		Pages:       copyPages(mem, free, uint64(freeBits)),
 		MonotonicNs: k.monotonicNs(),
 		Network:     k.net != nil,
@@ -259,6 +261,9 @@ func (s *Snapshot) Validate() error {
 	if s.MemoryBytes < linuxwasm2go.InitialMemoryBytes || s.MemoryBytes > hostMemoryBytes || s.MemoryBytes%pageSize != 0 {
 		return fmt.Errorf("kernel: the snapshot's memory size %d is not one of this kernel on this host", s.MemoryBytes)
 	}
+	if s.CPUs < 1 || s.CPUs > MaxCPUs {
+		return fmt.Errorf("kernel: the snapshot's kernel had %d CPUs, not 1 to %d", s.CPUs, MaxCPUs)
+	}
 	end := uint64(0)
 	for _, run := range s.Pages {
 		size := uint64(len(run.Data))
@@ -275,10 +280,10 @@ func (s *Snapshot) Validate() error {
 
 // Restore instantiates the kernel a snapshot saved, ready to Run on
 // from the snapshot. cfg is what New takes, with these differences:
-// MemoryBytes must be the snapshot's size or zero, Cmdline and Initrd
-// are not used (the kernel has booted), Disks must hold what they held
-// at the snapshot, and Network must be set exactly when the snapshot
-// had a network device.
+// MemoryBytes must be the snapshot's size or zero, CPUs the snapshot's
+// count or zero, Cmdline and Initrd are not used (the kernel has booted),
+// Disks must hold what they held at the snapshot, and Network must be set
+// exactly when the snapshot had a network device.
 //
 // The restored kernel sets its wall clock to the host's, continues its
 // monotonic clock from the snapshot, reseeds its random number
@@ -288,9 +293,6 @@ func (s *Snapshot) Validate() error {
 // holds only the pages it writes. (Where the host cannot make or map an
 // image of the memory, Windows among them, each has a copy.)
 func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
-	if maxGuestCPUs > 1 {
-		return nil, errors.New("kernel: snapshot restore is unavailable in the experimental SMP build")
-	}
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
@@ -300,6 +302,12 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 	if cfg.MemoryBytes != s.MemoryBytes {
 		return nil, fmt.Errorf("kernel: the snapshot has %d bytes of memory, the configuration asks for %d", s.MemoryBytes, cfg.MemoryBytes)
 	}
+	if cfg.CPUs == 0 {
+		cfg.CPUs = s.CPUs
+	}
+	if cfg.CPUs != s.CPUs {
+		return nil, fmt.Errorf("kernel: the snapshot's kernel has %d CPUs, the configuration asks for %d", s.CPUs, cfg.CPUs)
+	}
 	if had := s.Network; had != (cfg.Network != nil) {
 		if had {
 			return nil, errors.New("kernel: the snapshot has a network device, the configuration has none")
@@ -307,7 +315,6 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 		return nil, errors.New("kernel: the snapshot has no network device, the configuration has one")
 	}
 	var k *Kernel
-	var mem []byte
 	mapped, holdsPages, err := s.memory()
 	if err == nil {
 		var size uint64
@@ -321,25 +328,27 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 				copy(mapped[run.Offset:], run.Data)
 			}
 		}
-		mod, err := instantiateFromSnapshot(k, mapped, size)
+		c := k.cpus[0]
+		mod, err := instantiateFromSnapshot(k, c, mapped, size)
 		if err != nil {
 			base.UnmapMemory(mapped) //nolint:errcheck // returning the instantiation error
 			return nil, err
 		}
-		if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+		c.mod = mod
+		if c.guest, err = takeGuestCPU(c); err != nil {
 			base.UnmapMemory(mapped) //nolint:errcheck // returning the guest CPU setup error
 			return nil, err
 		}
 		k.mod = mod
+		k.takeIRQWord(mod)
 		k.mappedMem = mapped
 		k.mappedMemCleanup = runtime.AddCleanup(k, unmapKernelMemory, mapped)
-		mem = k.mod.Memory
 	} else if errors.Is(err, errors.ErrUnsupported) {
 		k, err = New(cfg)
 		if err != nil {
 			return nil, err
 		}
-		mem = k.mod.Memory
+		mem := k.mod.Memory
 		// The new instance's memory holds the kernel image as it is before
 		// boot; beyond it the memory is zero.
 		clear(mem[:linuxwasm2go.InitialMemoryBytes])
@@ -350,12 +359,16 @@ func Restore(cfg Config, s *Snapshot) (*Kernel, error) {
 		return nil, fmt.Errorf("kernel: cannot make the guest's memory: %w", err)
 	}
 	// Interrupts raised for the saved kernel are gone with their host.
-	clear(mem[uint64(linuxwasm2go.WasmHostIrqs(k.mod)):][:4])
+	k.clearIRQs()
+	k.raiseQueued()
 	if s.Vsock.Ready {
 		k.vsock.host.GuestReady(s.Vsock.GuestCID, s.Vsock.MaxPacket)
 	}
 	k.start = time.Now().Add(-time.Duration(s.MonotonicNs))
 	k.entry = linuxwasm2go.KwResume
+	// The kernel starts the other CPUs again, each to run its saved idle
+	// task on.
+	k.secondaryEntry = linuxwasm2go.KwSecondaryResume
 	return k, nil
 }
 

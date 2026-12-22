@@ -83,13 +83,21 @@ type SystemConfig struct {
 
 // CPUConfig is how the guest's emulated processor runs.
 type CPUConfig struct {
-	// Count is the requested vCPU count. Zero uses one vCPU.
-	// Two vCPUs require the experimental SMP interpreter build.
-	Count int
 	// JIT is how the guest's code is compiled to native code of the
 	// host, if at all. The zero value, NoJIT, interprets it.
 	JIT JIT
+	// Count is how many processors the guest has, from 1 to MaxCPUs; 0
+	// is one. Each runs on a goroutine of its own, so a guest with
+	// several runs that many of its threads and processes at once on the
+	// host's cores (as many as GOMAXPROCS lets run). The kernel brings
+	// the processors after the first up shortly after boot, and each
+	// takes about 9 MiB of the machine's memory for its emulator's state.
+	// A restored machine has its snapshot's count, which 0 takes.
+	Count int
 }
+
+// MaxCPUs is the most processors a machine has (CPUConfig.Count).
+const MaxCPUs = kernel.MaxCPUs
 
 // JIT is a way of compiling the guest's code to native code of the
 // host while it runs. Either maps executable memory into this process,
@@ -385,6 +393,9 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	case NoJIT, RegionJIT, BasicBlockJIT:
 	default:
 		return nil, fmt.Errorf("linux: unknown CPUConfig.JIT %v", config.CPU.JIT)
+	}
+	if config.CPU.Count < 0 || config.CPU.Count > MaxCPUs {
+		return nil, fmt.Errorf("linux: CPUConfig.Count %d is not 1 to %d", config.CPU.Count, MaxCPUs)
 	}
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,

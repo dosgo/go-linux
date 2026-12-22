@@ -36,13 +36,6 @@ import (
 
 const maxBlock = 64
 
-// A shared block charges its budget at words 0–1, polls at words 2–9
-// (the interrupt word and the code epoch, inlined; on either set it
-// exits with exitPoll), and its body starts at pollReturnWord. The poll
-// stub (stubs_unix_arm64.go) is no longer called by blocks; its
-// pollReturnWord is the same body offset.
-const pollReturnWord = 10
-
 const pageSize = 4096
 
 // Runtime stubs a block branches to.
@@ -55,7 +48,6 @@ const (
 	stubFPLoad          // x17 = return address: the guest's FPCR and FPSR into the host's
 	stubStep            // x17 = a site of an instruction for Go to run: exitStep
 	stubUnlinked        // x17 = a link slot: dispatch to its pc and link it
-	stubPoll            // x17 = return address: poll shared code epoch and IRQ
 	// stubPageCache: the first of 12 (stubPageCacheOf), x16 = an access's
 	// address, x17 = its site, where it goes on with x17 its page, x27
 	// = its page cache: the TLB check, and the cache filled.
@@ -83,7 +75,6 @@ type builder struct {
 	metered bool
 	// starts holds the word index of each instruction's code.
 	starts []int
-	shared bool // shared blocks poll at every entry, including linked entries
 }
 
 type coldCode struct {
@@ -100,7 +91,6 @@ type translation struct {
 	links []linkRef
 	// metered: charged an instruction at a time (translateMetered).
 	metered bool
-	shared  bool
 	// fpEnv: the block has an instruction that depends on FPCR or sets FPSR
 	// and loads the guest's FP state (stubFPLoad); verify requires the
 	// ones that do to run with it.
@@ -132,14 +122,14 @@ type linkRef struct {
 // translateBlock translates the guest instructions insns, which start
 // at pc and stay in one page.
 func translateBlock(pc uint64, insns []uint32) translation {
-	return translate(pc, insns, false, false, nil)
+	return translate(pc, insns, false, nil, false)
 }
 
 // translateUpTo is translateBlock that also ends the block before an
 // instruction at whose pc a block starts already (start), and links to
 // it: superblocks share their tails rather than copy them.
-func translateUpTo(pc uint64, insns []uint32, shared bool, start func(pc uint64) bool) translation {
-	return translate(pc, insns, false, shared, start)
+func translateUpTo(pc uint64, insns []uint32, cpus bool, start func(pc uint64) bool) translation {
+	return translate(pc, insns, false, start, cpus)
 }
 
 // translateMetered translates the block at pc as translateBlock does,
@@ -149,8 +139,8 @@ func translateUpTo(pc uint64, insns []uint32, shared bool, start func(pc uint64)
 // fit the budget left, so that translated code retires exactly the
 // budget (KW_EV_BUDGET at exactly 0) where kwemu would otherwise run
 // the rest.
-func translateMetered(pc uint64, insns []uint32) translation {
-	return translate(pc, insns, true, false, nil)
+func translateMetered(pc uint64, insns []uint32, cpus bool) translation {
+	return translate(pc, insns, true, nil, cpus)
 }
 
 // insnPool reuses the decoded instructions of a translation: the slice
@@ -161,7 +151,9 @@ var insnPool = sync.Pool{New: func() any {
 	return &s
 }}
 
-func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc uint64) bool) translation {
+// translate translates the block at pc for a guest with one CPU, or with
+// several (cpus; forCPUs).
+func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bool, cpus bool) translation {
 	isp := insnPool.Get().(*[]insn)
 	ds := (*isp)[:0]
 	defer func() {
@@ -173,6 +165,9 @@ func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc ui
 			break
 		}
 		i := decode(w)
+		if cpus {
+			i = forCPUs(i)
+		}
 		if i.op == opFallback || i.op == opAtomic && !hostLSE {
 			break
 		}
@@ -193,29 +188,8 @@ func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc ui
 		pc:      pc,
 		n:       len(ds),
 		metered: metered,
-		shared:  shared,
 	}
 	b.prologue()
-	if shared {
-		// The entry poll: the interrupt word and the code epoch, both
-		// acquire loads, OR'd into one test; on either set, out of line
-		// x17 = the block's start and exit with exitPoll (Go refunds the
-		// charge and services the interrupt or the invalidation). Uses
-		// x16, x24 and x27; leaves the flags and x17 alone on its path on.
-		b.a.ldrImm(3, t0, regS, 8*miscIRQ)
-		b.a.ldrImm(3, t3, regS, 8*miscCodeEpochPtr)
-		b.a.ldar(2, t0, t0)
-		b.a.ldar(3, t3, t3)
-		b.a.ldrImm(3, t2, regS, 8*miscCodeEpochSeen)
-		b.a.eorLSR(t3, t3, t2, 0)
-		b.a.orrReg(t0, t0, t3)
-		b.a.cbnz(true, t0, 0)
-		b.later(func(b *builder) {
-			b.a.adr(t1, 0-b.a.pos())
-			b.a.movz(t0, exitPoll, 0)
-			b.toStub(stubExit)
-		})
-	}
 	fpEnv := false
 	for _, i := range ds {
 		if fpEnvWord(i.word) {
@@ -245,7 +219,18 @@ func translate(pc uint64, insns []uint32, metered, shared bool, start func(pc ui
 		b.a.patch(c.branch, b.a.pos())
 		c.emit(b)
 	}
-	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered, shared: shared, fpEnv: fpEnv}
+	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered, fpEnv: fpEnv}
+}
+
+// forCPUs is what a guest with several CPUs makes of i (shared.go): its
+// barriers are the host's, and Go runs its exclusives, with atomic
+// operations, and its ISBs, which take the code other CPUs changed.
+func forCPUs(i insn) insn {
+	switch {
+	case i.op == opBarrier && isISB(i.word), i.op == opExclusive, i.op == opCLREX:
+		i.op = opFallback
+	}
+	return i
 }
 
 func endsBlock(o op) bool {
@@ -282,7 +267,7 @@ func (b *builder) jumpTo(pc uint64) {
 		b.loopBack()
 		return
 	}
-	if !b.shared && (pc < b.pc || pc>>12 != b.pc>>12) {
+	if pc < b.pc || pc>>12 != b.pc>>12 {
 		// A cycle of linked blocks has a branch back or to another page:
 		// there it sees the interrupt word, as dispatch would.
 		b.a.ldrImm(3, t0, regS, 8*miscIRQ)
@@ -341,10 +326,6 @@ func (b *builder) sideExit(taken uint64) {
 // loopBack branches to the block's start, or exits through stubLoopIRQ
 // if the interrupt word is set.
 func (b *builder) loopBack() {
-	if b.shared {
-		b.a.b(-b.a.pos()) // the block's entry polls
-		return
-	}
 	b.a.ldrImm(3, t0, regS, 8*miscIRQ)
 	b.a.ldrImm(2, t0, t0, 0)
 	b.a.cbnz(false, t0, 2)

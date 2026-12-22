@@ -50,10 +50,19 @@ const (
 // yield) regularly.
 const maxRun = 1 << 16
 
-// CPU translates one guest CPU. The host must serialize calls on each CPU.
+// CPU is one guest CPU of a kernel. It is not safe for concurrent use:/n// the kernel calls a CPU from one task at a time. A guest with several
+// CPUs has one each, made by a Shared (shared.go).
 type CPU struct {
 	st    *state
 	arena *arena
+	// shared is what this CPU's translator shares with the other CPUs'
+	// (nil: the guest has this CPU only), and seen how many of its
+	// changed pages it has dropped the translations of.
+	shared *Shared
+	seen   uint64
+	// resv is what the load-exclusive that opened the monitor read, which
+	// a store-exclusive compares with on several CPUs (exclusiveGo).
+	resv [2]uint64
 	// filled: the TLB sets setTLB wrote since the TLB was last emptied
 	// (up to maxFilled, past which FlushAll clears every set), so that
 	// FlushAll, which a guest does at every switch of address space,
@@ -63,10 +72,6 @@ type CPU struct {
 	// mem is the kernel's memory as of the current Run.
 	mem  []byte
 	base uintptr
-
-	// SMP CPUs share the IC IVAU counter, but own their translation caches.
-	epochAddr uint64
-	seenEpoch uint64
 
 	blocks []block
 	// freeBlocks: dropped records without code, whose slots may serve
@@ -127,6 +132,24 @@ type Stats struct {
 	JumpMisses  int // of them, to a valid block the jump cache lacked
 }
 
+// Add adds the counts of o, another CPU's, to s.
+func (s *Stats) Add(o Stats) {
+	s.Translated += o.Translated
+	s.GuestInsns += o.GuestInsns
+	s.CodeBytes += o.CodeBytes
+	s.Refused += o.Refused
+	s.Native += o.Native
+	s.Kwemu += o.Kwemu
+	s.Misses += o.Misses
+	s.Revalidated += o.Revalidated
+	s.Dropped += o.Dropped
+	s.Resets += o.Resets
+	s.FlushAlls += o.FlushAlls
+	s.FlushRanges += o.FlushRanges
+	s.Lookups += o.Lookups
+	s.JumpMisses += o.JumpMisses
+}
+
 // codePage is a page that holds translated code: the pcs of the blocks
 // translated from it, and a hash of its content as they were translated,
 // against which the page is checked (once per flush generation) before
@@ -179,23 +202,7 @@ type block struct {
 
 // New returns a CPU, or an error where translated code cannot run.
 func New() (*CPU, error) {
-	return newCPU(0)
-}
-
-// NewShared returns a translator for a vCPU sharing guest RAM. epochAddr
-// is the kernel-exported linear address of the IC IVAU counter.
-func NewShared(epochAddr uint64) (*CPU, error) {
-	if epochAddr == 0 || epochAddr&7 != 0 {
-		return nil, fmt.Errorf("translate: invalid code epoch address %#x", epochAddr)
-	}
-	return newCPU(epochAddr)
-}
-
-// newCPU builds a CPU; shared (epochAddr != 0) CPUs poll the interrupt
-// word and code epoch at every block entry, so their dispatch stub does
-// not check the interrupt word too.
-func newCPU(epochAddr uint64) (*CPU, error) {
-	a, err := newArena(epochAddr != 0)
+	a, err := newArena()
 	if err != nil {
 		return nil, err
 	}
@@ -204,120 +211,11 @@ func newCPU(epochAddr uint64) (*CPU, error) {
 		a.release() //nolint:errcheck // the error above is the one to report
 		return nil, err
 	}
-	c := &CPU{st: st, arena: a, pages: map[uint64]*codePage{}, vpages: map[uint64][]uint32{}, metered: map[uint32]uint32{}, flushes: 1, gen: 1, epochAddr: epochAddr}
+	c := &CPU{st: st, arena: a, pages: map[uint64]*codePage{}, vpages: map[uint64][]uint32{}, metered: map[uint32]uint32{}, flushes: 1, gen: 1}
 	c.st.clearTLB()
 	c.st.clearPageCaches()
 	c.st.clearJump()
 	return c, nil
-}
-
-// The kernel publishes each code invalidation of another CPU as a record
-// in the shared code epoch area (unkernel a64/tier.zig): the epoch counter
-// at offset 0, a journal version at 8, and the latest 512 records at 128,
-// each (epoch << 24) | linear page number. Reading it lets a CPU retire
-// only the pages another CPU changed instead of every translation.
-const (
-	codeJournalVersion = 0x4b57434f44450001
-	codeJournalOffset  = 128
-	codeJournalSize    = 512
-	codePageBits       = 24
-	codePageUnknown    = uint64(1<<codePageBits) - 1
-)
-
-func (c *CPU) checkCodeEpoch() {
-	epoch := atomic.LoadUint64((*uint64)(unsafe.Pointer(&c.mem[c.epochAddr])))
-	if epoch != c.seenEpoch {
-		seen := c.seenEpoch
-		c.seenEpoch = epoch
-		c.st.misc[miscCodeEpochSeen] = epoch
-		if c.retireJournal(seen, epoch) {
-			return
-		}
-		c.FlushAll()
-		c.resetArena()
-	}
-}
-
-// retireJournal retires the linear pages the kernel's code journal names
-// between the seen epoch and end; false when the journal cannot be read
-// (an old kernel, an overflowed ring or a global invalidation), where the
-// caller flushes everything.
-func (c *CPU) retireJournal(seen, end uint64) bool {
-	if end < seen || end-seen > codeJournalSize || end>>(64-codePageBits) != 0 {
-		return false
-	}
-	if uint64(len(c.mem)) < c.epochAddr+codeJournalOffset+codeJournalSize*8 {
-		return false
-	}
-	if c.le64(c.epochAddr+8) != codeJournalVersion {
-		return false
-	}
-	var pages [codeJournalSize]uint32
-	n := 0
-	last := codePageUnknown
-	for seq := seen + 1; seq <= end; seq++ {
-		off := c.epochAddr + codeJournalOffset + (seq&(codeJournalSize-1))*8
-		rec := atomic.LoadUint64((*uint64)(unsafe.Pointer(&c.mem[off])))
-		page := rec & codePageUnknown
-		if rec>>codePageBits != seq || page == codePageUnknown {
-			return false
-		}
-		if page == last {
-			continue
-		}
-		last = page
-		pages[n] = uint32(page)
-		n++
-	}
-	if n == 0 {
-		return true
-	}
-	c.retirePages(pages[:n])
-	return true
-}
-
-// retirePages forgets the translations, TLB entries and fetch walks of the
-// given linear page numbers. Other pages' translations stay.
-func (c *CPU) retirePages(pages []uint32) {
-	c.st.clearPageCaches()
-	retired := func(host uint64) bool {
-		for _, p := range pages {
-			if host == uint64(c.base)+uint64(p)<<12 {
-				return true
-			}
-		}
-		return false
-	}
-	for i := range c.st.tlb {
-		for w := range c.st.tlb[i] {
-			e := &c.st.tlb[i][w]
-			if e[0] != invalidTag && retired(e[1]) {
-				e[0], e[1] = invalidTag, 0
-			}
-			if e[2] != invalidTag && retired(e[3]) {
-				e[2], e[3] = invalidTag, 0
-			}
-		}
-	}
-	linRetired := func(lin uint64) bool {
-		for _, p := range pages {
-			if lin == uint64(p)<<12 {
-				return true
-			}
-		}
-		return false
-	}
-	for i := range c.fetch {
-		f := &c.fetch[i]
-		if f.flushes != 0 && linRetired(f.lin) {
-			*f = fetchWalk{}
-		}
-	}
-	for _, p := range pages {
-		if lin := uint64(p) << 12; c.pages[lin] != nil {
-			c.dropPage(lin)
-		}
-	}
 }
 
 // Close gives back the memory of the translated code and of the state.
@@ -425,14 +323,10 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 		c.FlushAll()
 	}
 	c.mem = mem
+	// Code another CPU's guest said changed (shared.go).
+	c.syncCode()
 	if regs+regsV+512 > uint64(len(mem)) || regs&15 != 0 {
 		panic(fmt.Sprintf("translate: struct kw_regs at %#x is outside the memory", regs))
-	}
-	if c.epochAddr != 0 {
-		if len(mem) < 8 || c.epochAddr > uint64(len(mem)-8) {
-			panic("translate: code epoch is outside guest memory")
-		}
-		c.st.misc[miscCodeEpochPtr] = uint64(c.base) + c.epochAddr
 	}
 	// Entry reads the pc as a branch does, kwemu's also before it stops
 	// at once for the budget or an interrupt: struct kw_regs never holds
@@ -464,13 +358,6 @@ func (c *CPU) Run(mem []byte, cpu, regs uint64, kwemu func() uint32, yield func(
 		if left == 0 {
 			c.storeRegs(regs)
 			return c.event(cpu, evBudget, left)
-		}
-		if c.epochAddr != 0 {
-			if _, pending := c.irqWord(cpu); pending {
-				c.storeRegs(regs)
-				return c.event(cpu, evInterrupt, left)
-			}
-			c.checkCodeEpoch()
 		}
 		b := c.lookup(cpu, c.pc)
 		if b == nil || b.n == 0 {
@@ -593,9 +480,6 @@ func (c *CPU) irqWord(cpu uint64) (uintptr, bool) {
 	if p == 0 || len(c.mem) < 4 || p > uint64(len(c.mem)-4) || p&3 != 0 {
 		return uintptr(unsafe.Pointer(&c.st.misc[miscZero])), false
 	}
-	if c.epochAddr != 0 {
-		return c.base + uintptr(p), atomic.LoadUint32((*uint32)(unsafe.Pointer(&c.mem[p]))) != 0
-	}
 	return c.base + uintptr(p), c.le32(p) != 0
 }
 
@@ -652,7 +536,7 @@ func (c *CPU) cold(cpu, regs uint64, left *uint64, kwemu func() uint32) (uint32,
 	n := min(len(code)/4, maxBlock)
 	k := 0
 	for k < n {
-		if w := binary.LittleEndian.Uint32(code[4*k:]); c.epochAddr == 0 && exclusiveWord(w) {
+		if w := binary.LittleEndian.Uint32(code[4*k:]); exclusiveWord(w) {
 			// Run here against the translator's monitor, never kwemu's.
 			if *left == 0 {
 				return 0, true
@@ -671,7 +555,7 @@ func (c *CPU) cold(cpu, regs uint64, left *uint64, kwemu func() uint32) (uint32,
 				n = j
 				break
 			}
-			if w := binary.LittleEndian.Uint32(code[4*j:]); c.mayStore(w) || c.epochAddr == 0 && exclusiveWord(w) {
+			if w := binary.LittleEndian.Uint32(code[4*j:]); c.mayStore(w) || exclusiveWord(w) {
 				break
 			}
 		}
@@ -696,7 +580,7 @@ func exclusiveWord(w uint32) bool {
 // translator owns the exclusive monitor. On SMP kwemu owns it.
 func (c *CPU) step(cpu, regs uint64, left *uint64, kwemu func() uint32) (uint32, bool) {
 	if lin, ok := c.fetchPage(cpu, c.pc); ok && c.pc&3 == 0 {
-		if w := c.le32(lin + c.pc&0xfff); c.epochAddr == 0 && exclusiveWord(w) {
+		if w := c.le32(lin + c.pc&0xfff); exclusiveWord(w) {
 			if *left == 0 {
 				return 0, true
 			}
@@ -753,8 +637,9 @@ func (c *CPU) exclusiveGo(cpu, regs uint64, left *uint64, i insn, kwemu func() u
 				return c.fault(cpu, regs, *left, va, acc)
 			}
 			var b [16]byte
-			copy(b[:bytes], c.mem[lin+va&0xfff:])
+			c.loadExclusive(b[:bytes], lin+va&0xfff)
 			v1, v2 := binary.LittleEndian.Uint64(b[:]), binary.LittleEndian.Uint64(b[8:])
+			c.resv = [2]uint64{v1, v2}
 			if i.pair && i.size == 2 { // a W pair: one word
 				v1, v2 = v1&0xffffffff, v1>>32
 			}
@@ -772,15 +657,13 @@ func (c *CPU) exclusiveGo(cpu, regs uint64, left *uint64, i insn, kwemu func() u
 				if c.pages[lin] != nil {
 					c.dropPage(lin) // a store into translated code
 				}
-				var b [16]byte
 				v1, v2 := x(i.rt), x(i.rt2)
 				if i.pair && i.size == 2 {
 					v1 = v1&0xffffffff | v2<<32
 				}
-				binary.LittleEndian.PutUint64(b[:], v1)
-				binary.LittleEndian.PutUint64(b[8:], v2)
-				copy(c.mem[lin+va&0xfff:], b[:bytes])
-				status = 0
+				if c.storeExclusive(lin+va&0xfff, bytes, v1, v2) {
+					status = 0
+				}
 			}
 			c.st.misc[miscResvAddr] = closedMonitor
 			set(i.rm, status)
@@ -790,6 +673,73 @@ func (c *CPU) exclusiveGo(cpu, regs uint64, left *uint64, i insn, kwemu func() u
 	*left--
 	c.put64(cpu+cpuICount, c.le64(cpu+cpuICount)+1)
 	return 0, true
+}
+
+// loadExclusive reads the bytes of a load-exclusive at the linear address
+// a into b: on several CPUs atomically, as far as one access can (a pair
+// of X registers is two, which its store-exclusive's comparison covers).
+func (c *CPU) loadExclusive(b []byte, a uint64) {
+	if c.shared == nil {
+		copy(b, c.mem[a:])
+		return
+	}
+	p := unsafe.Pointer(&c.mem[a])
+	switch len(b) {
+	case 4:
+		binary.LittleEndian.PutUint32(b, atomic.LoadUint32((*uint32)(p)))
+	case 8:
+		binary.LittleEndian.PutUint64(b, atomic.LoadUint64((*uint64)(p)))
+	case 16:
+		binary.LittleEndian.PutUint64(b, atomic.LoadUint64((*uint64)(p)))
+		binary.LittleEndian.PutUint64(b[8:], atomic.LoadUint64((*uint64)(unsafe.Add(p, 8))))
+	default:
+		// A byte or a halfword: its lane of the aligned word that holds
+		// it, read by an atomic load, which orders what follows after it
+		// as an acquiring load-exclusive must, also when its
+		// store-exclusive fails and stores nothing.
+		word := atomic.LoadUint32((*uint32)(unsafe.Pointer(&c.mem[a&^3])))
+		var w [4]byte
+		binary.LittleEndian.PutUint32(w[:], word)
+		copy(b, w[a&3:])
+	}
+}
+
+// storeExclusive stores the bytes of a store-exclusive whose monitor
+// holds, v1 then v2 (little-endian, the first n bytes), at the linear
+// address a, and reports whether it did. On one CPU it always does. On
+// several it is a compare-and-swap of what the load-exclusive read
+// (c.resv): it fails if another CPU stored something else there since.
+func (c *CPU) storeExclusive(a, n, v1, v2 uint64) bool {
+	if c.shared == nil {
+		var b [16]byte
+		binary.LittleEndian.PutUint64(b[:], v1)
+		binary.LittleEndian.PutUint64(b[8:], v2)
+		copy(c.mem[a:], b[:n])
+		return true
+	}
+	p := unsafe.Pointer(&c.mem[a])
+	switch n {
+	case 1, 2:
+		// The lane of the aligned word that holds it.
+		word := (*uint32)(unsafe.Pointer(&c.mem[a&^3]))
+		shift := (a & 3) * 8
+		mask := uint32(1)<<(8*n) - 1
+		for {
+			cur := atomic.LoadUint32(word)
+			if cur>>shift&mask != uint32(c.resv[0])&mask {
+				return false
+			}
+			if atomic.CompareAndSwapUint32(word, cur, cur&^(mask<<shift)|(uint32(v1)&mask)<<shift) {
+				return true
+			}
+		}
+	case 4:
+		return atomic.CompareAndSwapUint32((*uint32)(p), uint32(c.resv[0]), uint32(v1))
+	case 8:
+		return atomic.CompareAndSwapUint64((*uint64)(p), c.resv[0], v1)
+	default: // 16: a pair of X registers
+		return cas128((*[2]uint64)(p), c.resv[0], c.resv[1], v1, v2)
+	}
 }
 
 // fault raises KW_EV_FAULT of an access at va, at the instruction at pc.
@@ -818,9 +768,10 @@ func branchOrSVC(w uint32) bool {
 }
 
 // mayStore says whether w writes memory (storeRange's instructions), or
-// says code changed (IC IVAU): what invalidateStoreTarget looks at.
+// says code changed (IC IVAU), or, on several CPUs, takes the code other
+// CPUs changed (ISB): what invalidateStoreTarget looks at.
 func (c *CPU) mayStore(w uint32) bool {
-	if isICIVAU(w) {
+	if isICIVAU(w) || c.shared != nil && isISB(w) {
 		return true
 	}
 	if w&0x0a000000 != 0x08000000 && w&0xffffffe0 != 0xd50b7420 { // loads and stores; DC ZVA
@@ -916,15 +867,7 @@ func (c *CPU) pageOf(cpu, va uint64, access int) (uint64, walkResult) {
 		if a < physBase || uint64(len(c.mem)) < 8 || a > uint64(len(c.mem))-8 {
 			return 0, walkKwemu
 		}
-		var e uint64
-		if c.epochAddr != 0 {
-			if a&7 != 0 {
-				return 0, walkKwemu
-			}
-			e = atomic.LoadUint64((*uint64)(unsafe.Pointer(&c.mem[a])))
-		} else {
-			e = c.le64(a)
-		}
+		e := c.le64(a)
 		if e&pteV == 0 {
 			return 0, walkFault
 		}
@@ -1134,9 +1077,9 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 	var wbuf [maxBlock]uint32
 	words := wbuf[:n]
 	for k := range words {
-		words[k] = c.translationWord(lin + off + 4*uint64(k))
+		words[k] = c.le32(lin + off + 4*uint64(k))
 	}
-	t := translateUpTo(pc, words, c.epochAddr != 0, func(p uint64) bool {
+	t := translateUpTo(pc, words, c.shared != nil, func(p uint64) bool {
 		id, ok := c.byPC.get(c.blocks, p)
 		return ok && c.blocks[id].n > 0 && c.blocks[id].gen == c.gen
 	})
@@ -1151,7 +1094,7 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 	if t.n > 0 {
 		mark := c.nlinks
 		c.linkSlots(&t)
-		if err := verifyMode(pc, t, c.nlinks, false, c.epochAddr != 0); err != nil {
+		if err := verifyMode(pc, t, c.nlinks, false); err != nil {
 			// A fault of the translator: kwemu runs the instruction.
 			c.stats.Refused++
 			c.nlinks = mark
@@ -1208,36 +1151,6 @@ func (c *CPU) lookup(cpu, pc uint64) *block {
 // budget's ends there.
 const noMetered = ^uint32(0)
 
-// translationWord ends the native block before an instruction that must
-// execute in kwemu. This covers the exclusive class and CASP/CLREX (the
-// ordered loads and stores, the LSE read-modify-write operations and
-// CAS when the host implements LSE, and the DSB, DMB and ISB barriers
-// are translated natively, so the block goes on past them).
-func (c *CPU) translationWord(addr uint64) uint32 {
-	w := c.le32(addr)
-	if c.epochAddr == 0 {
-		return w
-	}
-	switch {
-	case w&0x3f000000 == 0x08000000: // exclusives, ordered, CAS(P)
-		if d := decode(w); d.op == opOrdered || d.op == opAtomic && hostLSE {
-			return w
-		}
-		return 0 // undefined, so the translator stops before it
-	case w&0x3f200c00 == 0x38200000: // LSE read-modify-write
-		if hostLSE && decode(w).op == opAtomic {
-			return w
-		}
-		return 0
-	case w&0xfffff01f == 0xd503301f: // barriers and CLREX
-		if decode(w).op == opBarrier {
-			return w
-		}
-		return 0
-	}
-	return w
-}
-
 // meteredOf returns the metered translation of block b, which lookup
 // just returned (its code page holds what b was translated from), made
 // the first time it is asked for; nil if it cannot be made, where Run
@@ -1257,15 +1170,15 @@ func (c *CPU) meteredOf(b *block) *block {
 	lin, off := uint64(b.page)<<12, b.pc&0xfff
 	words := make([]uint32, b.n)
 	for k := range words {
-		words[k] = c.translationWord(lin + off + 4*uint64(k))
+		words[k] = c.le32(lin + off + 4*uint64(k))
 	}
-	t := translate(b.pc, words, true, c.epochAddr != 0, nil)
+	t := translateMetered(b.pc, words, c.shared != nil)
 	if t.n != int(b.n) || !c.arena.fits(len(t.words)) || c.nlinks+len(t.links) > maxLinks {
 		return nil
 	}
 	mark := c.nlinks
 	c.linkSlots(&t)
-	if err := verifyMode(b.pc, t, c.nlinks, true, c.epochAddr != 0); err != nil {
+	if err := verifyMode(b.pc, t, c.nlinks, true); err != nil {
 		c.stats.Refused++
 		c.nlinks = mark
 		return nil
@@ -1627,7 +1540,7 @@ func (c *CPU) siteAt(b *block, off uintptr) int {
 // or DC ZVA, the pages of every address it may write; for IC IVAU, the
 // page of its address.
 func (c *CPU) invalidateStoreTarget(cpu uint64) {
-	if len(c.pages) == 0 {
+	if len(c.pages) == 0 && c.shared == nil {
 		return
 	}
 	lin, ok := c.fetchPage(cpu, c.pc)
@@ -1637,7 +1550,8 @@ func (c *CPU) invalidateStoreTarget(cpu uint64) {
 	w := c.le32(lin + c.pc&0xfff)
 	if isICIVAU(w) {
 		// Code at Xt changed, maybe by the kernel (read() into it),
-		// which no store of the guest showed: its page's translations go.
+		// which no store of the guest showed: its page's translations go,
+		// on every CPU (shared.go).
 		g := bits(w, 4, 0)
 		if g == 31 {
 			return
@@ -1646,9 +1560,22 @@ func (c *CPU) invalidateStoreTarget(cpu uint64) {
 		if !ok {
 			page, ok = c.walk(cpu, c.st.regs[g], accExec) // an execute-only page
 		}
-		if ok && c.pages[page] != nil {
+		if !ok {
+			return
+		}
+		if c.shared != nil {
+			c.shared.changed(page)
+		}
+		if c.pages[page] != nil {
 			c.dropPage(page)
 		}
+		return
+	}
+	if c.shared != nil && isISB(w) {
+		c.syncCode()
+		return
+	}
+	if len(c.pages) == 0 {
 		return
 	}
 	lo, hi, ok := c.storeRange(w)
@@ -1668,6 +1595,12 @@ func (c *CPU) invalidateStoreTarget(cpu uint64) {
 // isICIVAU says whether w is IC IVAU, Xt, which a program runs after it
 // changed code (a store, or the kernel's write) and before it runs it.
 func isICIVAU(w uint32) bool { return w&0xffffffe0 == 0xd50b7520 }
+
+// isISB says whether w is ISB.
+func isISB(w uint32) bool { return w&0xfffff0ff == 0xd50330df }
+
+// isBarrier says whether w is DMB or DSB (of any domain and kind).
+func isBarrier(w uint32) bool { return w&0xfffff0ff == 0xd50330bf || w&0xfffff0ff == 0xd503309f }
 
 // storeRange is the range of guest virtual addresses the instruction w
 // (which kwemu is about to run) may write, from the current registers:

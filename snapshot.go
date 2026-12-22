@@ -178,6 +178,7 @@ type snapshotHeader struct {
 	Version     int               `json:"version"`
 	Kernel      string            `json:"kernel"`
 	MemoryBytes uint64            `json:"memoryBytes"`
+	CPUs        int               `json:"cpus"`
 	MonotonicNs uint64            `json:"monotonicNs"`
 	Vsock       kernel.VsockState `json:"vsock"`
 	Network     bool              `json:"network"`
@@ -193,7 +194,7 @@ type snapshotHeader struct {
 func (s *Snapshot) WriteTo(w io.Writer) (int64, error) {
 	k := s.kernel
 	header, err := json.Marshal(snapshotHeader{
-		Version: snapshotVersion, Kernel: k.Kernel, MemoryBytes: k.MemoryBytes, MonotonicNs: k.MonotonicNs,
+		Version: snapshotVersion, Kernel: k.Kernel, MemoryBytes: k.MemoryBytes, CPUs: k.CPUs, MonotonicNs: k.MonotonicNs,
 		Vsock: k.Vsock, Network: k.Network, Image: s.image, Mounts: s.mounts, Programs: s.programs, Runs: len(k.Pages),
 	})
 	if err != nil {
@@ -250,7 +251,7 @@ func ReadSnapshot(r io.Reader) (*Snapshot, error) {
 		return nil, fmt.Errorf("linux: snapshot version %d is not supported", header.Version)
 	}
 	k := &kernel.Snapshot{
-		Kernel: header.Kernel, MemoryBytes: header.MemoryBytes, MonotonicNs: header.MonotonicNs,
+		Kernel: header.Kernel, MemoryBytes: header.MemoryBytes, CPUs: header.CPUs, MonotonicNs: header.MonotonicNs,
 		Vsock: header.Vsock, Network: header.Network,
 	}
 	if header.Runs < 0 || uint64(header.Runs) > header.MemoryBytes {

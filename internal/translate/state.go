@@ -109,14 +109,12 @@ const (
 	miscLinked          // the slots the unlinked stub linked since Go took its notes (state.linked; CPU.drainLinked), linkedRing if more
 	miscHostFPCR        // the host's FPCR and FPSR while translated code runs
 	miscHostFPSR
-	miscFPState       // 1: the guest's FPCR and FPSR are in the host's (stubFPLoad)
-	miscResvAddr      // the exclusive monitor (opExclusive): its address, ^0 when closed
-	miscResvSize      // and its bytes
-	miscPCReturn      // stubPageCache: where to go on (x17 as it was called)
-	miscPCSlot        // and the page cache it fills
-	miscCodeEpochPtr  // host address of kwemu's shared code epoch
-	miscCodeEpochSeen // last code epoch checked by Go
-	miscCount         = 32
+	miscFPState  // 1: the guest's FPCR and FPSR are in the host's (stubFPLoad)
+	miscResvAddr // the exclusive monitor (opExclusive): its address, ^0 when closed
+	miscResvSize // and its bytes
+	miscPCReturn // stubPageCache: where to go on (x17 as it was called)
+	miscPCSlot   // and the page cache it fills
+	miscCount    = 32
 )
 
 const (

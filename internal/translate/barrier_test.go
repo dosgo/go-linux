@@ -62,7 +62,7 @@ func TestVerifyBarrierAndCounters(t *testing.T) {
 	if err := verify(pc, tr, 0); err != nil {
 		t.Errorf("verify: %v", err)
 	}
-	mt := translateMetered(pc, words)
+	mt := translateMetered(pc, words, false)
 	if mt.n != tr.n {
 		t.Fatalf("metered %d instructions, want %d", mt.n, tr.n)
 	}

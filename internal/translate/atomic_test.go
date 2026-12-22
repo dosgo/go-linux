@@ -114,7 +114,7 @@ func TestVerifyAtomics(t *testing.T) {
 			if err := verify(pc, tr, 0); err != nil {
 				t.Errorf("%#x: %v", words[0], err)
 			}
-			mt := translateMetered(pc, words)
+			mt := translateMetered(pc, words, false)
 			if mt.n != tr.n {
 				t.Fatalf("%#x: metered %d instructions, want %d", words[0], mt.n, tr.n)
 			}
@@ -207,7 +207,7 @@ func TestVerifyOrdered(t *testing.T) {
 		if err := verify(pc, tr, 0); err != nil {
 			t.Errorf("%#x: %v", words[0], err)
 		}
-		mt := translateMetered(pc, words)
+		mt := translateMetered(pc, words, false)
 		if mt.n != tr.n {
 			t.Fatalf("%#x: metered %d instructions, want %d", words[0], mt.n, tr.n)
 		}
@@ -370,7 +370,7 @@ func TestVerifyAtomicTemplates(t *testing.T) {
 			if err := verify(pc, tr, len(tr.links)); err != nil {
 				t.Fatalf("random block %#08x: %v", words[:tr.n], err)
 			}
-			if mt := translateMetered(pc, words[:tr.n]); mt.n != tr.n {
+			if mt := translateMetered(pc, words[:tr.n], false); mt.n != tr.n {
 				t.Fatalf("metered random block %#08x: %d instructions", words[:tr.n], mt.n)
 			} else if err := verify(pc, mt, len(mt.links)); err != nil {
 				t.Fatalf("metered random block %#08x: %v", words[:tr.n], err)

@@ -40,13 +40,13 @@ type arena struct {
 	state []byte
 }
 
-func newArena(shared bool) (*arena, error) {
+func newArena() (*arena, error) {
 	mem, wmem, err := reserveCode()
 	if err != nil {
 		return nil, fmt.Errorf("translate: reserving code memory: %w", err)
 	}
 	a := &arena{mem: mem, wmem: wmem, base: uintptr(unsafe.Pointer(unsafe.SliceData(mem)))}
-	stubs, entry, offs := stubCode(shared)
+	stubs, entry, offs := stubCode()
 	if err := a.write(0, stubs); err != nil {
 		_ = a.release()
 		return nil, err
@@ -157,7 +157,7 @@ func (a *arena) run(target uintptr, s *state, budget int64) int64 {
 // Available reports whether translated code runs here: arm64 Linux and
 // macOS, in a process that may map memory executable.
 func Available() error {
-	a, err := newArena(true)
+	a, err := newArena()
 	if err != nil {
 		return err
 	}

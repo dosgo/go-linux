@@ -17,11 +17,11 @@ import (
 
 // kw_host_jit_caps bits.
 const (
-	// The compiler uses memory64. SMP advertises shared memory so
-	// kwemu polls interrupts with an atomic load. No SIMD or table
-	// import is advertised.
+	// jitCapAvailable: the host compiles. The other bits stay clear: a
+	// 64-bit memory, not eager, not shared, no function table (kwemu
+	// then hands the ops it would call the interpreter for back
+	// instead), no SIMD.
 	jitCapAvailable = 1
-	jitCapShared    = 1 << 3
 )
 
 // jitSlots is the size of kwemu's slot pool: the last entries of the
@@ -54,10 +54,12 @@ type JITStats struct {
 	CompileTime time.Duration
 }
 
-// jitHost owns the JIT frame, statistics and function slots of one vCPU.
+// jitHost is the host side of kwemu's JIT for one CPU of a kernel.
 type jitHost struct {
 	k *Kernel
-	// Calls on this CPU use the same frame and never run concurrently.
+	// frame is the memory compiled code runs with. A JIT host serves one
+	// CPU, and compiled code calls nothing, so at most one call runs at
+	// a time and they share it.
 	frame *jit.Frame
 	// slots holds the slots that have a compiled function, with what
 	// the slot held before the first compile into it.
@@ -72,7 +74,10 @@ type jitSlot struct {
 
 func newJITHost(k *Kernel) *jitHost {
 	h := &jitHost{k: k, slots: map[int32]*jitSlot{}}
-	h.stats.Enabled = k.cfg.JIT && jit.Available() == nil
+	// Not beside BasicBlockJIT: a TLB flush another CPU leaves for the end
+	// of kwemu's compile (kw_emu.h, jit_busy / flush_all) reaches kwemu's
+	// TLB only, not the translator's.
+	h.stats.Enabled = k.cfg.JIT && !k.cfg.BasicBlockJIT && jit.Available() == nil
 	if h.stats.Enabled {
 		h.frame = new(jit.Frame)
 	}
@@ -82,9 +87,6 @@ func newJITHost(k *Kernel) *jitHost {
 func (h *jitHost) caps() int32 {
 	if !h.stats.Enabled {
 		return 0
-	}
-	if maxGuestCPUs > 1 {
-		return jitCapAvailable | jitCapShared
 	}
 	return jitCapAvailable
 }
@@ -212,21 +214,20 @@ func (h *jitHost) release() {
 	}
 }
 
-// JITStats reports all vCPUs' counters after Close.
+// JITStats reports what the JIT hosts of every CPU have done together.
+// Call it after Close.
 func (k *Kernel) JITStats() JITStats {
-	stats := k.jit.stats
-	for _, cpu := range k.secondaries {
-		if cpu == nil {
-			continue
-		}
-		s := cpu.jit.stats
-		stats.Compiled += s.Compiled
-		stats.Live += s.Live
-		stats.Freed += s.Freed
-		stats.Refused += s.Refused
-		stats.WasmBytes += s.WasmBytes
-		stats.CodeBytes += s.CodeBytes
-		stats.CompileTime += s.CompileTime
+	var sum JITStats
+	for _, c := range k.startedCPUs() {
+		s := c.jit.stats
+		sum.Enabled = sum.Enabled || s.Enabled
+		sum.Compiled += s.Compiled
+		sum.Live += s.Live
+		sum.Freed += s.Freed
+		sum.Refused += s.Refused
+		sum.WasmBytes += s.WasmBytes
+		sum.CodeBytes += s.CodeBytes
+		sum.CompileTime += s.CompileTime
 	}
-	return stats
+	return sum
 }

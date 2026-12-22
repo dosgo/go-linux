@@ -9,7 +9,7 @@ type arena struct {
 	stubs [numStubs]uintptr
 }
 
-func newArena(bool) (*arena, error) {
+func newArena() (*arena, error) {
 	return nil, errors.New("translate: translated code runs on arm64 Linux and macOS only")
 }
 
@@ -28,6 +28,6 @@ func (a *arena) run(uintptr, *state, int64) int64 { return 0 }
 // Available reports whether translated code runs here: never on this
 // system or processor.
 func Available() error {
-	_, err := newArena(true)
+	_, err := newArena()
 	return err
 }

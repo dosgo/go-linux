@@ -14,7 +14,7 @@ package translate
 // return to enter.
 //
 // dispatch (x17 = guest pc): exit with exitIRQ if the interrupt word
-// is set (not shared CPUs: the target block's poll checks it); branch
+// is set; branch
 // to pc's translation if pc is word-aligned and below 2^48 and the jump
 // cache has it in the current epoch, else exit with exitLookup. The pc
 // it exits with, or looks up again, is the address the branch reaches
@@ -50,7 +50,7 @@ var homePairs, homeSingles = func() (pairs [][2]uint32, singles []uint32) {
 
 // stubCode returns the stubs' code, the index of entry, and the index of
 // each stub.
-func stubCode(shared bool) (words []uint32, entry int, offs [numStubs]int) {
+func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 	var a asm
 	regs := func() { a.subImm(t0, regS, 256) }
 	// untag sets d to the address a branch to n reaches (untag); d may
@@ -137,16 +137,10 @@ func stubCode(shared bool) (words []uint32, entry int, offs [numStubs]int) {
 		} else {
 			offs[stubDispatch] = a.pos()
 		}
-		irq := -1
-		if !shared {
-			// Shared blocks poll the interrupt word at their entry (the
-			// target block of every dispatch), so only a CPU whose blocks
-			// do not poll checks it here.
-			a.ldrImm(3, t0, regS, 8*miscIRQ)
-			a.ldrImm(2, t0, t0, 0)
-			irq = a.pos()
-			a.cbnz(false, t0, 0)
-		}
+		a.ldrImm(3, t0, regS, 8*miscIRQ)
+		a.ldrImm(2, t0, t0, 0)
+		irq := a.pos()
+		a.cbnz(false, t0, 0)
 		// A pc of 2^48 or more, or not word-aligned, has no translation,
 		// and its tag (state.go, jumpTag) could be another's: bits 48-63
 		// mix with the epoch's (an old epoch's entry would match), and
@@ -219,34 +213,11 @@ func stubCode(shared bool) (words []uint32, entry int, offs [numStubs]int) {
 		a.patch(toLookup, a.pos())
 		a.movz(t0, exitLookup, 0)
 		a.b(offs[stubExit] - a.pos())
-		if irq >= 0 {
-			a.patch(irq, a.pos())
-			untag(t1, t1)
-			a.movz(t0, exitIRQ, 0)
-			a.b(offs[stubExit] - a.pos())
-		}
+		a.patch(irq, a.pos())
+		untag(t1, t1)
+		a.movz(t0, exitIRQ, 0)
+		a.b(offs[stubExit] - a.pos())
 	}
-
-	// poll: x17 points just past the block's fixed poll call. No
-	// guest instruction has run, so Go can refund the entry charge.
-	offs[stubPoll] = a.pos()
-	// Both tests (interrupt word, code epoch) in one: the two pointers are
-	// loaded before either acquire load, then the results OR'd and one
-	// branch taken if either is set. Uses x27; leaves the flags alone.
-	a.ldrImm(3, t0, regS, 8*miscIRQ)
-	a.ldrImm(3, t3, regS, 8*miscCodeEpochPtr)
-	a.ldar(2, t0, t0)
-	a.ldar(3, t3, t3)
-	a.ldrImm(3, t2, regS, 8*miscCodeEpochSeen)
-	a.eorLSR(t3, t3, t2, 0)
-	a.orrReg(t0, t0, t3)
-	pending := a.pos()
-	a.cbnz(true, t0, 0)
-	a.br(t1)
-	a.patch(pending, a.pos())
-	a.subImm(t1, t1, 4*pollReturnWord)
-	a.movz(t0, exitPoll, 0)
-	a.b(offs[stubExit] - a.pos())
 
 	// budget, loopIRQ
 	offs[stubBudget] = a.pos()
