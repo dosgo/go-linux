@@ -44,25 +44,10 @@ type Config struct {
 	// Mounts are the host file systems the guest sees. Without any,
 	// the machine has no access to the host's files.
 	Mounts []Mount
-	// BaseMounts are host file systems mounted in the guest's base
-	// system (outside an OCIImage's root) before the image's root is
-	// set up, for example to expose a disk image to take the image's
-	// writable overlay. A machine restored from a snapshot cannot use
-	// them.
-	BaseMounts []Mount
-	// RootDiskImage, if not empty, names an ext4 file system file
-	// inside /run/go-linux/hostdisk (mounted from BaseMounts) that holds
-	// an OCIImage's writable overlay (upper and work) instead of guest
-	// memory. The image must already contain an ext4 file system; the
-	// guest attaches it to /dev/loop0.
-	RootDiskImage string
-
 	// RootDiskBlock, when not nil, is the writable overlay disk attached as a
-	// native block device (/dev/wdb) instead of a file served over hostfs and
-	// set up with losetup. Reader/Writer talk directly to the host file with
-	// ReadAt/WriteAt, so guest block IO skips the p9/hostfs protocol. Size must
-	// be the disk size in bytes. Requires RootDiskImage to be empty (the native
-	// block device replaces the loop-backed root disk).
+	// native block device (/dev/wdb). Reader/Writer talk directly to the host
+	// file with ReadAt/WriteAt, so guest block IO skips the p9/hostfs file
+	// protocol. Size must be the disk size in bytes.
 	RootDiskBlock *DiskFile
 	// Programs are programs of the host the guest runs as its own.
 	// Without any, every program of the guest runs on its emulated
@@ -375,10 +360,6 @@ type Machine struct {
 	// machine.
 	published sync.Mutex
 	listeners []io.Closer
-
-	// mounts is the one 9p server that serves all host mounts of this
-	// machine (base mounts and mounts in the image's root).
-	mounts *mountState
 }
 
 // New boots a machine. Without Config.Mounts, Config.Programs and
@@ -429,10 +410,6 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	if err != nil {
 		return nil, err
 	}
-	baseMounts, err := resolveMounts(config.BaseMounts)
-	if err != nil {
-		return nil, err
-	}
 	programs, programPaths, err := resolvePrograms(config.Programs)
 	if err != nil {
 		return nil, err
@@ -459,9 +436,6 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	// it was saved with, whatever the Config says now.
 	networked := !access.DeniesAll() || config.Network.Permit != nil || peers != nil
 	if snapshot != nil {
-		if config.RootDiskImage != "" {
-			return nil, errors.New("linux: a root disk image cannot be restored from a snapshot")
-		}
 		if err := snapshot.fits(config); err != nil {
 			return nil, err
 		}
@@ -516,13 +490,6 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	if name := config.Network.Name; err == nil && name != "" {
 		if err = vm.runSystem(ctx, "hostname", name); err != nil {
 			err = fmt.Errorf("linux: the machine's name: %w", err)
-		}
-	}
-	// Host file systems the image's root needs before it is set up (for
-	// example the host directory holding its writable disk image).
-	if err == nil && snapshot == nil && len(baseMounts) > 0 {
-		if err = vm.mountAt(ctx, "", nil, baseMounts); err != nil {
-			err = fmt.Errorf("linux: the base mounts: %w", err)
 		}
 	}
 	// A restored guest has its root as it was saved.
