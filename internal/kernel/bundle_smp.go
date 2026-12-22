@@ -22,6 +22,10 @@ func instantiateBundle(k *Kernel, size uint64) (*base.Module, error) {
 		return nil, fmt.Errorf("kernel: SMP memory %d exceeds limit %d", size, uint64(maxMemoryBytes))
 	}
 	owner := &base.Module{Threads: &base.ThreadPool{}, MemSize: &atomic.Uint64{}}
+	// A memory64 bundle gives each instance the limit of its own MaxMem
+	// (linearMemoryInstanceLimit): without it the reservation would be
+	// just the guard and not one byte of memory would be committed.
+	owner.MaxMem = size
 	mem, err := base.AdoptLinearMemory(owner, size, size)
 	if err != nil {
 		return nil, err
