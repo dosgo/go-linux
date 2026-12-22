@@ -27,6 +27,12 @@ func absent(name string) {
 	panic(fmt.Sprintf("kernel called %s of a device the host does not provide", name))
 }
 
+// Wasm_sync_begin and Wasm_sync_end bracket the kernel's sync(2) work
+// item; a host that does not wait for the guest's sync has nothing to do
+// for either.
+func (d *devices) Wasm_sync_begin(*base.Module) {}
+func (d *devices) Wasm_sync_end(*base.Module)   {}
+
 func (d *devices) Wasm_switch_to(m *base.Module, prev, next int64, isNew, prevDead int32) int64 {
 	return d.scheduler().switchTo(m, prev, next, isNew != 0, prevDead != 0)
 }
