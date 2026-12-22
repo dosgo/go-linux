@@ -48,16 +48,16 @@ func TestTrapEndsRunWithAnError(t *testing.T) {
 func TestSwitchToAnUnknownTaskIsATrap(t *testing.T) {
 	k := newKernel(t, Config{})
 	unwound := false
-	k.tasks.spawn(func() {
+	k.cpus[0].tasks.spawn(func() {
 		defer func() {
 			if r := recover(); r != nil {
 				_, unwound = r.(stackDropped)
 				panic(r)
 			}
 		}()
-		k.tasks.switchTo(k.mod, 0x1000, 0x2000, false, false)
+		k.cpus[0].tasks.switchTo(k.mod, 0x1000, 0x2000, false, false)
 	})
-	k.tasks.running.Wait()
+	k.running.Wait()
 	if !errors.Is(k.fault, errTrap) {
 		t.Errorf("fault %v, want a trap naming the task", k.fault)
 	}
@@ -71,11 +71,11 @@ func TestSwitchToAnUnknownTaskIsATrap(t *testing.T) {
 func TestSwitchAfterTheEndUnwinds(t *testing.T) {
 	k := newKernel(t, Config{})
 	k.exit(Result{Kind: ExitHalt})
-	k.tasks.spawn(func() {
-		k.tasks.switchTo(k.mod, 0x1000, 0x2000, false, false)
+	k.cpus[0].tasks.spawn(func() {
+		k.cpus[0].tasks.switchTo(k.mod, 0x1000, 0x2000, false, false)
 		panic("switchTo returned in an ended kernel")
 	})
-	k.tasks.running.Wait()
+	k.running.Wait()
 	if k.fault != nil || k.result.Kind != ExitHalt {
 		t.Errorf("fault %v, result %+v; want no fault and the halt", k.fault, k.result)
 	}
@@ -90,7 +90,7 @@ func TestMaxMemoryBytesIsTheModules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mod, err := instantiate(k, size)
+	mod, err := instantiate(k, k.cpus[0], size)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestMaxMemoryBytesIsTheModules(t *testing.T) {
 	if mod.MaxMem != size {
 		t.Errorf("the machine's memory may grow to %d bytes, want its size, %d", mod.MaxMem, size)
 	}
-	whole := linuxwasm2go.NewWithWASIReserve(k.wasi, env{}, &devices{k: k}, 0)
+	whole := linuxwasm2go.NewWithWASIReserve(k.wasi, env{}, &devices{k: k, c: k.cpus[0]}, 0)
 	defer linuxwasm2go.ReleaseMemory(whole)
 	if whole.MaxMem != maxMemoryBytes {
 		t.Errorf("the module's memory may grow to %d bytes; maxMemoryBytes is %d", whole.MaxMem, uint64(maxMemoryBytes))

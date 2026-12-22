@@ -77,7 +77,7 @@ func TestAccessPastGuestMemoryInGuestCodeIsATrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	const outside = 0xf000_0000
-	k.tasks.spawn(func() { linuxwasm2go.RetFromFork(k.mod, outside, outside) })
+	k.cpus[0].tasks.spawn(func() { linuxwasm2go.RetFromFork(k.mod, outside, outside) })
 	select {
 	case <-k.done:
 	case <-time.After(time.Minute):

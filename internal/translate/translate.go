@@ -117,14 +117,14 @@ type linkRef struct {
 // translateBlock translates the guest instructions insns, which start
 // at pc and stay in one page.
 func translateBlock(pc uint64, insns []uint32) translation {
-	return translate(pc, insns, false, nil)
+	return translate(pc, insns, false, nil, false)
 }
 
 // translateUpTo is translateBlock that also ends the block before an
 // instruction at whose pc a block starts already (start), and links to
 // it: superblocks share their tails rather than copy them.
-func translateUpTo(pc uint64, insns []uint32, start func(pc uint64) bool) translation {
-	return translate(pc, insns, false, start)
+func translateUpTo(pc uint64, insns []uint32, cpus bool, start func(pc uint64) bool) translation {
+	return translate(pc, insns, false, start, cpus)
 }
 
 // translateMetered translates the block at pc as translateBlock does,
@@ -134,17 +134,22 @@ func translateUpTo(pc uint64, insns []uint32, start func(pc uint64) bool) transl
 // fit the budget left, so that translated code retires exactly the
 // budget (KW_EV_BUDGET at exactly 0) where kwemu would otherwise run
 // the rest.
-func translateMetered(pc uint64, insns []uint32) translation {
-	return translate(pc, insns, true, nil)
+func translateMetered(pc uint64, insns []uint32, cpus bool) translation {
+	return translate(pc, insns, true, nil, cpus)
 }
 
-func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bool) translation {
+// translate translates the block at pc for a guest with one CPU, or with
+// several (cpus; forCPUs).
+func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bool, cpus bool) translation {
 	var ds []insn
 	for _, w := range insns {
 		if len(ds) > 0 && start != nil && start(pc+4*uint64(len(ds))) {
 			break
 		}
 		i := decode(w)
+		if cpus {
+			i = forCPUs(i)
+		}
 		if i.op == opFallback {
 			break
 		}
@@ -186,6 +191,19 @@ func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bo
 		c.emit(b)
 	}
 	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered}
+}
+
+// forCPUs is what a guest with several CPUs makes of i (shared.go): its
+// barriers are the host's, and Go runs its exclusives, with atomic
+// operations, and its ISBs, which take the code other CPUs changed.
+func forCPUs(i insn) insn {
+	switch {
+	case i.op == opNOP && isBarrier(i.word):
+		i.op = opBarrier
+	case i.op == opNOP && isISB(i.word), i.op == opExclusive, i.op == opCLREX:
+		i.op = opFallback
+	}
+	return i
 }
 
 func endsBlock(o op) bool {
@@ -387,6 +405,8 @@ func (b *builder) insn(i insn) bool {
 	case opCopy:
 		b.copyInsn(i)
 	case opNOP:
+	case opBarrier:
+		b.a.dmbISH()
 	case opADR:
 		if i.rt != 31 {
 			v := b.insnPC() + uint64(i.off)
