@@ -1,4 +1,4 @@
-//go:build (darwin || linux || android) && arm64 && !race
+//go:build ((darwin && !ios) || linux || android) && arm64 && !race
 
 package jit
 

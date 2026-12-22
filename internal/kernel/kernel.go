@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -122,6 +124,12 @@ type Kernel struct {
 	// callers close the kernel.
 	release sync.Once
 
+	// mappedMem, when non-nil, is a base.MapMemory reservation owned by
+	// this Kernel (used by Restore to skip initial data/BSS setup),
+	// released via base.UnmapMemory instead of linuxwasm2go.ReleaseMemory.
+	mappedMem        []byte
+	mappedMemCleanup runtime.Cleanup
+
 	// snapshots holds the Snapshot call that waits for the kernel's
 	// snapshot point; it has room for one.
 	snapshots chan *snapshotRequest
@@ -138,22 +146,61 @@ type Kernel struct {
 
 // New instantiates the kernel without running it.
 func New(cfg Config) (*Kernel, error) {
+	k, size, err := newKernelBase(cfg)
+	if err != nil {
+		return nil, err
+	}
+	// The kernel imports its memory: the host decides its size, and the
+	// kernel sizes its RAM from memory.size at boot.
+	mod, err := instantiate(k, size)
+	if err != nil {
+		return nil, err
+	}
+	mod.MaxMem = size
+	if k.cpu, err = takeGuestCPU(k, mod); err != nil {
+		linuxwasm2go.ReleaseMemory(mod)
+		return nil, err
+	}
+	k.irqMu.Lock()
+	k.mod = mod
+	k.irqMu.Unlock()
+	return k, nil
+}
+
+// maxMemoryBytes is the most memory the kernel can be given: the maximum
+// its memory declares (64 GiB, which linux-wasm's build sets in place of
+// the 16 GiB unkernel's link gives a wasm64 kernel), which the module
+// states only once made (base.Module.MaxMem,
+// checked by a test). Asked for more, New refuses before it makes the
+// module, whose memory a host without a guarded reservation (Windows)
+// would allocate at the size asked.
+const maxMemoryBytes = 64 << 30
+
+// hostMemoryBytes is the most memory the kernel can be given on this
+// host: maxMemoryBytes, or, where an int has 32 bits, the whole pages an
+// int counts, as the memory is a Go slice.
+const hostMemoryBytes = min(maxMemoryBytes, math.MaxInt&^(pageSize-1))
+
+func newKernelBase(cfg Config) (*Kernel, uint64, error) {
 	if cfg.CPUs == 0 {
 		cfg.CPUs = 1
 	}
 	if cfg.CPUs < 1 || cfg.CPUs > maxGuestCPUs {
-		return nil, fmt.Errorf("kernel: this build supports 1 to %d vCPUs, got %d", maxGuestCPUs, cfg.CPUs)
+		return nil, 0, fmt.Errorf("kernel: this build supports 1 to %d vCPUs, got %d", maxGuestCPUs, cfg.CPUs)
 	}
 	if cfg.MemoryBytes < linuxwasm2go.InitialMemoryBytes {
-		return nil, fmt.Errorf("kernel: MemoryBytes %d is below the kernel image size %d", cfg.MemoryBytes, uint64(linuxwasm2go.InitialMemoryBytes))
+		return nil, 0, fmt.Errorf("kernel: MemoryBytes %d is below the kernel image size %d", cfg.MemoryBytes, uint64(linuxwasm2go.InitialMemoryBytes))
+	}
+	if cfg.MemoryBytes > hostMemoryBytes {
+		return nil, 0, fmt.Errorf("kernel: MemoryBytes %d is more than the kernel's memory can have on this host, %d", cfg.MemoryBytes, uint64(hostMemoryBytes))
 	}
 	size := (cfg.MemoryBytes + pageSize - 1) / pageSize * pageSize
 	if len(cfg.Disks) > maxDisks {
-		return nil, fmt.Errorf("kernel: %d disks given, the kernel takes at most %d", len(cfg.Disks), maxDisks)
+		return nil, 0, fmt.Errorf("kernel: %d disks given, the kernel takes at most %d", len(cfg.Disks), maxDisks)
 	}
 	for i, disk := range cfg.Disks {
 		if disk.Reader == nil || disk.Size <= 0 || disk.Size%blockSectorSize != 0 {
-			return nil, fmt.Errorf("kernel: disk %d needs a Reader and a size that is a positive multiple of %d bytes", i, blockSectorSize)
+			return nil, 0, fmt.Errorf("kernel: disk %d needs a Reader and a size that is a positive multiple of %d bytes", i, blockSectorSize)
 		}
 	}
 	if cfg.Cmdline == "" {
@@ -189,29 +236,9 @@ func New(cfg Config) (*Kernel, error) {
 		k.net = &netDevice{k: k}
 		k.net.attach(cfg.Network(k.net.deliver))
 	}
-	// The kernel imports its memory: the host decides its size, and the
-	// kernel sizes its RAM from memory.size at boot. The instance starts
-	// with the kernel image's pages and is grown to the configured size
-	// before anything runs; MaxMem then keeps the guest from growing it.
-	mod, err := instantiate(k, size)
-	if err != nil {
-		return nil, err
-	}
-	mod.MaxMem = size
-	if k.cpu, err = takeGuestCPU(k, mod); err != nil {
-		linuxwasm2go.ReleaseMemory(mod)
-		return nil, err
-	}
-	k.irqMu.Lock()
-	k.mod = mod
-	k.irqMu.Unlock()
-	return k, nil
+	return k, size, nil
 }
 
-// instantiate makes the kernel's module instance with room for size
-// bytes of memory. The generated constructor panics when the host has
-// no address space left for the memory; that is the caller's error to
-// handle, not the end of the process.
 func instantiate(k *Kernel, size uint64) (mod *base.Module, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -219,6 +246,19 @@ func instantiate(k *Kernel, size uint64) (mod *base.Module, err error) {
 		}
 	}()
 	return instantiateBundle(k, size)
+}
+
+func instantiateFromSnapshot(k *Kernel, mem []byte, size uint64) (mod *base.Module, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			mod, err = nil, fmt.Errorf("kernel: cannot adopt the guest's memory: %v", r)
+		}
+	}()
+	return linuxwasm2go.NewFromSnapshot(k.wasi, env{}, &devices{k: k}, mem, size, nil), nil
+}
+
+func unmapKernelMemory(mem []byte) {
+	base.UnmapMemory(mem) //nolint:errcheck // GC cleanup has nowhere to report an unmap error
 }
 
 // Run boots the kernel, or resumes the snapshot it was restored from,
@@ -275,7 +315,15 @@ func (k *Kernel) Close() error {
 		// largest size plus guard pages (Unix), it goes back now rather
 		// than when the garbage collector gets to the instance.
 		k.irqMu.Lock()
-		linuxwasm2go.ReleaseMemory(k.mod)
+		if k.mappedMem != nil {
+			k.mappedMemCleanup.Stop()
+			base.UnmapMemory(k.mappedMem) //nolint:errcheck // kernel is closing
+			k.mappedMem = nil
+			k.mod.Memory = nil
+			k.mod.M = nil
+		} else {
+			linuxwasm2go.ReleaseMemory(k.mod)
+		}
 		k.jit.release()
 		k.cpu.release()
 		// Elsewhere the memory is the Go heap's, which the collector

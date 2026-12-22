@@ -48,8 +48,8 @@ func (d *devices) scheduler() *tasks {
 // stack for a kernel backtrace. This host has none to add: an empty
 // string.
 func (d *devices) Wasm_dump_stacktrace(m *base.Module, buf, max int64) {
-	if max > 0 {
-		m.Memory[uint32(buf)] = 0
+	if b, ok := guestBytes(m.Memory, uint64(buf), 1); ok && max > 0 {
+		b[0] = 0
 	}
 }
 

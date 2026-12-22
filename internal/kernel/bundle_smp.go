@@ -18,9 +18,8 @@ func instantiateBundle(k *Kernel, size uint64) (*base.Module, error) {
 	k.secondaries = make([]*secondaryCPU, k.cfg.CPUs-1)
 	// Allocate directly in the runtime's guarded mapping. Giving the
 	// constructor a Go-heap slice would copy the entire guest RAM into one.
-	const maxMemoryBytes = 65534 * pageSize
 	if size > maxMemoryBytes {
-		return nil, fmt.Errorf("kernel: SMP memory %d exceeds limit %d", size, maxMemoryBytes)
+		return nil, fmt.Errorf("kernel: SMP memory %d exceeds limit %d", size, uint64(maxMemoryBytes))
 	}
 	owner := &base.Module{Threads: &base.ThreadPool{}, MemSize: &atomic.Uint64{}}
 	mem, err := base.AdoptLinearMemory(owner, size, size)
@@ -98,9 +97,9 @@ func (k *Kernel) signalHostIRQs(bits uint32) bool {
 	if m == nil || k.exited() {
 		return false
 	}
-	addr := uint32(linuxwasm2go.WasmHostIrqs(m))
+	addr := linuxwasm2go.WasmHostIrqs(m)
 	setHostIRQs(m.Memory[addr:], bits)
-	base.AtomicNotify(m, int32(addr), 0, 1)
+	base.AtomicNotify_m64(m, addr, 0, 1)
 	return true
 }
 
@@ -112,8 +111,8 @@ func (k *Kernel) waitOnIRQWord(m *base.Module, duration time.Duration, bounded b
 		duration = time.Minute
 	}
 	if duration > 0 {
-		addr := int32(linuxwasm2go.WasmHostIrqs(m))
-		base.AtomicWait32(m, addr, 0, 0, duration.Nanoseconds())
+		addr := linuxwasm2go.WasmHostIrqs(m)
+		base.AtomicWait32_m64(m, addr, 0, 0, duration.Nanoseconds())
 	}
 	return true
 }

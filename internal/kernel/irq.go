@@ -48,6 +48,6 @@ func (k *Kernel) deliverIRQs(m *base.Module) {
 	if bits == 0 {
 		return
 	}
-	word := k.mod.Memory[uint32(linuxwasm2go.WasmHostIrqs(k.mod)):]
+	word := k.mod.Memory[uint64(linuxwasm2go.WasmHostIrqs(k.mod)):]
 	setHostIRQs(word, bits)
 }

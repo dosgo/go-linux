@@ -1,8 +1,8 @@
 # The unkernel release the test images come from; it matches the kernel
 # bundle github.com/goccy/linuxwasm2go carries.
-UNKERNEL_RELEASE ?= v0.3.0-261207-8a09fc1
+UNKERNEL_RELEASE ?= v0.3.0-261211-8c60aa6
 UNKERNEL_URL     := https://github.com/pithings/unkernel/releases/download/$(UNKERNEL_RELEASE)
-ALPINE_SHA256    := 8ed3ab20d0e2124f5e77d530c72688c4d2bdd0e092e1febac06e3379dff5cc23
+ALPINE_SHA256    := 562fe5903b78ff621cb06ba89c16a07a62eb951fbbad3a2873975a09541c28bc
 
 # Project tools run through tools/go.mod, so that a contributor and a CI
 # runner use the same version; never through an ambient PATH.
@@ -19,8 +19,14 @@ LINT := go tool -modfile=tools/go.mod golangci-lint
 #
 # The files of no platform it lints are formatted all the same (gofmt),
 # and those of the race detector's build are linted as such once.
+#
+# Only platforms whose build takes the kernel's translation as assembly
+# are linted: arm64, and amd64 at GOAMD64=v2, which lint sets. Elsewhere
+# (amd64 at v1, the default) the translation is Go source of hundreds of
+# megabytes, which the linter does not get through.
 LINT_PLATFORMS ?= linux/arm64 linux/amd64 darwin/arm64 windows/amd64
 lint: export GOWORK = off
+lint: export GOAMD64 = v2
 lint:
 	@set -e; unformatted=$$(gofmt -l .); \
 	if [ -n "$$unformatted" ]; then echo "not gofmt-formatted:"; echo "$$unformatted"; exit 1; fi; \
