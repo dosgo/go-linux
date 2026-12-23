@@ -266,6 +266,13 @@ func (a *asm) br(n reg) { a.emit(0xd61f0000 | uint32(n)<<5) }
 // ret emits RET (X30).
 func (a *asm) ret() { a.emit(0xd65f03c0) }
 
+// dmbISH is DMB ISH: a full barrier for the CPUs of the inner shareable
+// domain, which the host's and so the guest's CPUs are.
+func (a *asm) dmbISH() { a.emit(wDMBISH) }
+
+// wDMBISH is the word of DMB ISH.
+const wDMBISH = 0xd5033bbf
+
 // mrsNZCV emits MRS Xt, NZCV.
 func (a *asm) mrsNZCV(t reg) { a.emit(0xd53b4200 | uint32(t)) }
 

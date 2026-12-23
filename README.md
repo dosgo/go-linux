@@ -301,7 +301,7 @@ itself. Each field gives it one thing:
 | `Programs` | Go functions of the host that run as processes of the guest |
 | `Process` | the environment, working directory and user of its programs |
 | `Limits` | memory, a time limit and an output limit for `Exec`, the number of host programs at once |
-| `CPU` | `JIT`: how the guest's code is compiled to native code: `NoJIT` (the default), `RegionJIT` or `BasicBlockJIT` (arm64 Linux and macOS) |
+| `CPU` | `JIT`: how the guest's code is compiled to native code: `NoJIT` (the default), `RegionJIT` or `BasicBlockJIT` (arm64 Linux and macOS); `Count`: how many processors the guest has, 1 (the default) to 16 |
 | `System` | how the guest's system boots: `RandomizeAddresses`, the processes' address space layout randomization (off by default) |
 
 `Mounts`, `Network` and `Programs` are the only ways a machine reaches
@@ -412,6 +412,16 @@ and compile code the guest chooses.
   Each compiled function is proved on its machine code to keep its
   memory accesses inside the guest's memory and its branches inside its
   code before it runs.
+
+`Config.CPU.Count` gives the guest more than one processor, each run by a
+goroutine of its own, so the guest's threads and processes run at once
+on the host's cores. Four copies of a shell loop, with `BasicBlockJIT`,
+took 1.30 s on one processor, 0.83 s on two and 0.45 s on four. The
+kernel brings the processors after the first up shortly after boot, and
+each takes about 9 MiB of the machine's memory. A machine of one
+processor runs the same kernel: against the earlier kernel of one
+processor, programs run as fast and writing and reading files of the
+guest's memory takes about 1.4 times as long.
 
 ## Requirements
 

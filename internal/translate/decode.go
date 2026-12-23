@@ -28,6 +28,7 @@ const (
 	opDCZVA               // DC ZVA, Xt: zero 64 bytes
 	opExclusive           // LDXR, LDAXR, STXR, STLXR, and their pairs (rm: the status register)
 	opCLREX               // CLREX: close the exclusive monitor
+	opBarrier             // DMB, DSB on several CPUs: DMB ISH (translate, forCPUs)
 )
 
 // field is a register field of a copied instruction.
