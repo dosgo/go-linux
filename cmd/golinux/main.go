@@ -22,6 +22,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
@@ -140,20 +141,86 @@ func save(args []string) int {
 		return 1
 	}
 	defer closing(image)
-	file, err := os.Create(*output)
-	if err != nil {
+	if err := saveImage(*output, image); err != nil {
 		fmt.Fprintln(os.Stderr, "golinux:", err)
 		return 1
 	}
+	return 0
+}
+
+// saveImage gives the new image its name only after it is complete.
+func saveImage(output string, image *oci.Image) error {
+	info, err := os.Lstat(output)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		// These links name streams, even when redirected to a regular file.
+		switch output {
+		case "/dev/stdout":
+			_, err := image.WriteTo(os.Stdout)
+			return err
+		case "/dev/stderr":
+			_, err := image.WriteTo(os.Stderr)
+			return err
+		}
+		info, err = os.Stat(output)
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			output, err = filepath.EvalSymlinks(output)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if err == nil && info.Mode()&(os.ModeDevice|os.ModeNamedPipe) != 0 {
+		file, err := os.OpenFile(output, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		_, err = image.WriteTo(file)
+		return errors.Join(err, file.Close())
+	}
+	mode := os.FileMode(0o666)
+	switch {
+	case err == nil:
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%s: not a regular file", output)
+		}
+		// Rename checks the directory's permissions. Check that the file
+		// itself can be opened for writing, without truncating it.
+		existing, err := os.OpenFile(output, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err := existing.Close(); err != nil {
+			return err
+		}
+		mode = 0o600
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	// New outputs keep the same default permissions as os.Create.
+	dir, _ := filepath.Split(output)
+	part := dir + ".golinux-save-" + rand.Text() + ".part"
+	file, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		os.Remove(part) //nolint:errcheck // the part is gone after a successful rename
+	}()
 	if _, err := image.WriteTo(file); err != nil {
-		fmt.Fprintln(os.Stderr, "golinux:", errors.Join(err, file.Close(), os.Remove(*output)))
-		return 1
+		return errors.Join(err, file.Close())
+	}
+	if info != nil {
+		if err := file.Chmod(info.Mode().Perm()); err != nil {
+			return errors.Join(err, file.Close())
+		}
 	}
 	if err := file.Close(); err != nil {
-		fmt.Fprintln(os.Stderr, "golinux:", errors.Join(err, os.Remove(*output)))
-		return 1
+		return err
 	}
-	return 0
+	return os.Rename(part, output)
 }
 
 func images() int {
