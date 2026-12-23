@@ -8,9 +8,10 @@ package translate
 // A copied instruction's V registers are the host's V registers, so the
 // instruction runs on the host as it is encoded, exactly as the guest
 // would encode it; the decoder's job is only to recognise the encodings
-// kwemu implements and set the insn's register fields. Every other
-// encoding (crypto, later architecture versions, reserved) is left to
-// kwemu, which raises its ILLEGAL or executes it.
+// kwemu implements and set the insn's register fields. SHA256's four
+// instructions are copied too where the host implements FEAT_SHA2.
+// Every other encoding (the rest of crypto, later architecture versions,
+// reserved) is left to kwemu, which raises its ILLEGAL or executes it.
 
 // features is which optional instructions the guest's ISA enables
 // (unkernel's kw_set_isa; the kernel's kw.isa=armv8,+atomics).
@@ -41,10 +42,27 @@ func decodeSIMD(i *insn) {
 	}
 	top := w >> 28
 	// The crypto extensions: op0 = 1100 (SHA3, SHA512), 0100 (AES, SHA1),
-	// 0110 (SHA256). kwemu implements them, the translator does not, and
-	// kwemu raises ILLEGAL for later versions' neighbours in the same
-	// encodings: all of the space is kwemu's.
-	if top == 0b1100 || w&0xff3e0c00 == 0x4e280800 || w&0xff208c00 == 0x5e000000 || w&0xff3e0c00 == 0x5e280800 {
+	// 0110 (SHA256). SHA256H, SHA256H2, SHA256SU0 and SHA256SU1 run as
+	// copies where the host implements FEAT_SHA2 (as with hostLSE, the
+	// guest's kw.isa= is assumed to leave them on, as our kernel does);
+	// the rest stay with kwemu, which raises ILLEGAL for later versions'
+	// neighbours in the same encodings.
+	if w&0xff208c00 == 0x5e000000 {
+		if bits(w, 23, 22) == 0 && hostHWCAP&hwcapSHA2 != 0 {
+			switch bits(w, 14, 12) {
+			case 4, 5, 6: // SHA256H, SHA256H2, SHA256SU1
+				i.copy()
+			}
+		}
+		return
+	}
+	if w&0xff3e0c00 == 0x5e280800 {
+		if bits(w, 23, 22) == 0 && bits(w, 16, 12) == 2 && hostHWCAP&hwcapSHA2 != 0 {
+			i.copy() // SHA256SU0
+		}
+		return
+	}
+	if top == 0b1100 || w&0xff3e0c00 == 0x4e280800 {
 		return
 	}
 	if top&0b1000 != 0 {

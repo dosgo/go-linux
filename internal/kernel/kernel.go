@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -225,6 +226,9 @@ func newKernelBase(cfg Config) (*Kernel, uint64, error) {
 	}
 	if cfg.Cmdline == "" {
 		cfg.Cmdline = linuxwasm2go.Cmdline
+	}
+	if !strings.Contains(cfg.Cmdline, "kw.isa=") {
+		cfg.Cmdline += " " + translate.GuestISA()
 	}
 	if cfg.RandomizeAddresses {
 		// The base initramfs's /init reads kw.aslr from the command line
