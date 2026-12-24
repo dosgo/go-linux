@@ -50,6 +50,13 @@ type Config struct {
 	// file with ReadAt/WriteAt, so guest block IO skips the p9/hostfs file
 	// protocol. Size must be the disk size in bytes.
 	RootDiskBlock *DiskFile
+	// RawDisks, when not empty, are extra native block devices attached
+	// after RootDiskBlock (or right after the image when there is no
+	// RootDiskBlock): /dev/wdb, /dev/wdc, ... in order. They are not used by
+	// the root overlay; they let tools in the base system format, check or
+	// grow a disk image before it becomes RootDiskBlock. A restored machine
+	// keeps the disks of its snapshot.
+	RawDisks []*DiskFile
 	// Programs are programs of the host the guest runs as its own.
 	// Without any, every program of the guest runs on its emulated
 	// processor.
@@ -479,6 +486,12 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 			Writer: config.RootDiskBlock,
 			Size:   config.RootDiskBlock.Size,
 		})
+	}
+	for _, d := range config.RawDisks {
+		if d == nil {
+			continue
+		}
+		cfg.Disks = append(cfg.Disks, kernel.Disk{Reader: d, Writer: d, Size: d.Size})
 	}
 	mounts, err := resolveMounts(config.Mounts)
 	if err != nil {
