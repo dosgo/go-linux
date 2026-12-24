@@ -37,6 +37,7 @@ func blockAt(words []uint32, k int, pc uint64) translation {
 // TestTranslationsVerify: every block the translator makes of real
 // code, and of random code, passes verify.
 func TestTranslationsVerify(t *testing.T) {
+	withLSE(t)
 	code := guestCode(t)
 	blocks := 0
 	for k := range code {
@@ -49,7 +50,7 @@ func TestTranslationsVerify(t *testing.T) {
 		if err := verify(pc, tr, len(tr.links)); err != nil {
 			t.Fatalf("block at word %d: %v", k, err)
 		}
-		if mt := translateMetered(pc, code[k:k+tr.n], false); mt.n != tr.n {
+		if mt := translateMetered(pc, code[k:k+tr.n], ISAKwemu, false); mt.n != tr.n {
 			t.Fatalf("metered block at word %d: %d instructions, want %d", k, mt.n, tr.n)
 		} else if err := verify(pc, mt, len(mt.links)); err != nil {
 			t.Fatalf("metered block at word %d: %v", k, err)
@@ -73,7 +74,7 @@ func TestTranslationsVerify(t *testing.T) {
 		if err := verify(pc, tr, len(tr.links)); err != nil {
 			t.Fatalf("random block %#08x: %v", words[:tr.n], err)
 		}
-		if mt := translateMetered(pc, words[:tr.n], false); mt.n != tr.n {
+		if mt := translateMetered(pc, words[:tr.n], ISAKwemu, false); mt.n != tr.n {
 			t.Fatalf("metered random block %#08x: %d instructions", words[:tr.n], mt.n)
 		} else if err := verify(pc, mt, len(mt.links)); err != nil {
 			t.Fatalf("metered random block %#08x: %v", words[:tr.n], err)
@@ -114,6 +115,9 @@ var templates = []struct{ fixed, mask uint32 }{
 	{0xd50b7420, 0xffffffe0}, // DC ZVA
 	{0x10000000, 0x1f000000}, // ADR, ADRP
 	{0x0e000c00, 0xbfe0fc00}, // DUP (general)
+	{0x38200000, 0x3f200c00}, // LSE atomic memory operations (with the host's LSE)
+	{0x08a07c00, 0x3fa07c00}, // CAS (with the host's LSE)
+	{0x089ffc00, 0x3fbffc00}, // LDAR, STLR
 }
 
 func randomWord(rng *rand.Rand) uint32 {
@@ -572,7 +576,7 @@ func TestVerifyMeteredBlocks(t *testing.T) {
 	const pc = 0x401000
 	// nop; cbz x0, .+12; nop; ldr x1, [x2]; svc #0
 	insns := []uint32{0xd503201f, 0xb4000060, 0xd503201f, 0xf9400041, 0xd4000001}
-	base := translateMetered(pc, insns, false)
+	base := translateMetered(pc, insns, ISAKwemu, false)
 	if base.n != len(insns) {
 		t.Fatalf("translated %d of %d instructions", base.n, len(insns))
 	}
@@ -850,7 +854,7 @@ func TestVerifyPageCaches(t *testing.T) {
 func TestVerifyMeteredMeterListAndMode(t *testing.T) {
 	const pc = 0x401000
 	insns := []uint32{0xd503201f, 0xd503201f, 0xd503201f, 0xd4000001} // nop x3; svc #0
-	base := translateMetered(pc, insns, false)
+	base := translateMetered(pc, insns, ISAKwemu, false)
 	if err := verifyAs(pc, base, len(base.links), true); err != nil {
 		t.Fatalf("the unchanged block: %v", err)
 	}
@@ -929,5 +933,241 @@ func TestVerifyExitsOnTheirTestsBranch(t *testing.T) {
 		if err := verify(pc, c.tr, 0); err == nil || !strings.Contains(err.Error(), c.why) {
 			t.Errorf("%s: %v; want refused: %s", c.name, err, c.why)
 		}
+	}
+}
+
+// withLSE has the translator take the LSE atomics for the test, as on a
+// host with them: verify needs no host support.
+func withLSE(t *testing.T) {
+	t.Helper()
+	old := hostISA
+	hostISA |= ISALSE
+	t.Cleanup(func() { hostISA = old })
+}
+
+// TestVerifyRefusesAtomics: verify refuses an LSE atomic access that is
+// not through the TLB's write half, wider than its check, or with other
+// registers than a block may use.
+func TestVerifyRefusesAtomics(t *testing.T) {
+	withLSE(t)
+	// ldaddalb w1, w2, [x3]; cas x4, x5, [x24] (the CAS's address tested
+	// aligned to 8 bytes)
+	guestWords := []uint32{0x38e10062, 0xc8a47f05}
+	const pc = 0x401000
+	base := translateBlock(pc, guestWords)
+	if base.n != len(guestWords) {
+		t.Fatalf("translated %d of %d instructions", base.n, len(guestWords))
+	}
+	if err := verify(pc, base, len(base.links)); err != nil {
+		t.Fatalf("the unchanged block: %v", err)
+	}
+	isAtomic := func(w uint32) bool { return w&0x3f200c00 == 0x38200000 || w&0x3fa07c00 == 0x08a07c00 }
+	find := func(tr translation, nth int, match func(uint32) bool) int {
+		for i, w := range tr.words {
+			if match(w) {
+				if nth == 0 {
+					return i
+				}
+				nth--
+			}
+		}
+		t.Fatal("no such word")
+		return -1
+	}
+	var a asm
+	enc := func(f func(*asm)) uint32 {
+		a.w = a.w[:0]
+		f(&a)
+		return a.w[0]
+	}
+	ldpRead := enc(func(a *asm) { a.ldpX(t3, t1, t1, tlbOffset) })
+	ldpWrite := enc(func(a *asm) { a.ldpX(t3, t1, t1, tlbOffset+16) })
+	for _, c := range []struct {
+		name   string
+		change func(tr *translation)
+	}{
+		{"an atomic through the guest's address", func(tr *translation) {
+			i := find(*tr, 0, isAtomic)
+			tr.words[i] = tr.words[i]&^(31<<5) | uint32(t0)<<5
+		}},
+		{"an atomic through the read half", func(tr *translation) {
+			tr.words[find(*tr, 0, func(w uint32) bool { return w == ldpWrite })] = ldpRead
+		}},
+		{"an atomic wider than its check", func(tr *translation) {
+			i := find(*tr, 0, isAtomic)
+			tr.words[i] |= 3 << 30 // the byte's check, eight bytes
+		}},
+		{"an atomic without its page's host address", func(tr *translation) {
+			tr.words[find(*tr, 0, func(w uint32) bool { return w == wHostAddr })] = enc(func(a *asm) { a.movReg(0, 0) })
+		}},
+		{"an atomic whose result is its address", func(tr *translation) {
+			i := find(*tr, 0, isAtomic)
+			tr.words[i] = tr.words[i]&^31 | uint32(t1)
+		}},
+		{"an atomic writing x28", func(tr *translation) {
+			i := find(*tr, 0, isAtomic)
+			tr.words[i] = tr.words[i]&^31 | 28
+		}},
+		{"a CAS's compare value from the state pointer", func(tr *translation) {
+			i := find(*tr, 1, isAtomic)
+			tr.words[i] = tr.words[i]&^(31<<16) | uint32(regS)<<16
+		}},
+		{"an atomic without its alignment test", func(tr *translation) {
+			i := find(*tr, 0, func(w uint32) bool { return w == wAlign[3] }) // the CAS's
+			tr.words[i+1] = enc(func(a *asm) { a.movReg(0, 0) })             // its CBNZ
+		}},
+		{"an atomic tested for less alignment than its bytes", func(tr *translation) {
+			i := find(*tr, 0, func(w uint32) bool { return w == wAlign[3] })
+			tr.words[i] = wAlign[2]
+		}},
+		{"a CAS writing x18", func(tr *translation) {
+			i := find(*tr, 1, isAtomic)
+			tr.words[i] = tr.words[i]&^(31<<16) | 18<<16
+		}},
+	} {
+		tr := base
+		tr.words = append([]uint32(nil), base.words...)
+		c.change(&tr)
+		if err := verify(pc, tr, len(base.links)); err == nil {
+			t.Errorf("%s: accepted", c.name)
+		} else {
+			t.Logf("%s: %v", c.name, err)
+		}
+	}
+}
+
+func TestVerifyRefusesStructureAccesses(t *testing.T) {
+	// st4 {v0.16b-v3.16b}, [x3]; ld1 {v4.16b}, [x5]; ld1 {v6.s}[1], [x7];
+	// ld3r {v8.8h-v10.8h}, [x2]
+	guestWords := []uint32{0x4c000060, 0x4c4070a4, 0x0d4090e6, 0x4d40e448}
+	const pc = 0x401000
+	base := translateBlock(pc, guestWords)
+	if base.n != len(guestWords) {
+		t.Fatalf("translated %d of %d instructions", base.n, len(guestWords))
+	}
+	if err := verify(pc, base, len(base.links)); err != nil {
+		t.Fatalf("the unchanged block: %v", err)
+	}
+	isStruct := func(w uint32) bool { return w&0xbe000000 == 0x0c000000 }
+	find := func(tr translation, nth int, match func(uint32) bool) int {
+		for i, w := range tr.words {
+			if match(w) {
+				if nth == 0 {
+					return i
+				}
+				nth--
+			}
+		}
+		t.Fatal("no such word")
+		return -1
+	}
+	var a asm
+	enc := func(f func(*asm)) uint32 {
+		a.w = a.w[:0]
+		f(&a)
+		return a.w[0]
+	}
+	ldpRead := enc(func(a *asm) { a.ldpX(t3, t1, t1, tlbOffset) })
+	ldpWrite := enc(func(a *asm) { a.ldpX(t3, t1, t1, tlbOffset+16) })
+	for _, c := range []struct {
+		name   string
+		change func(tr *translation)
+	}{
+		{"a structure access through the guest's address", func(tr *translation) {
+			i := find(*tr, 1, isStruct)
+			tr.words[i] = tr.words[i]&^(31<<5) | uint32(t0)<<5
+		}},
+		{"a structure store through the read half", func(tr *translation) {
+			tr.words[find(*tr, 0, func(w uint32) bool { return w == ldpWrite })] = ldpRead
+		}},
+		{"a structure load wider than its check", func(tr *translation) {
+			i := find(*tr, 1, isStruct)
+			tr.words[i] = tr.words[i]&^(15<<12) | 2<<12 // LD1 of four registers: 64 bytes, checked 16
+		}},
+		{"a single structure wider than its check", func(tr *translation) {
+			i := find(*tr, 2, isStruct)
+			tr.words[i] |= 1 << 21 // LD2: 8 bytes, checked 4
+		}},
+		{"a structure access with a post-index", func(tr *translation) {
+			i := find(*tr, 3, isStruct)
+			tr.words[i] |= 1<<23 | 31<<16 // x17 written back
+		}},
+		{"a structure access without its page's host address", func(tr *translation) {
+			tr.words[find(*tr, 0, func(w uint32) bool { return w == wHostAddr })] = enc(func(a *asm) { a.movReg(0, 0) })
+		}},
+		{"a structure access of a reserved form", func(tr *translation) {
+			i := find(*tr, 0, isStruct)
+			tr.words[i] |= 1 << 12 // opcode 0001
+		}},
+	} {
+		tr := base
+		tr.words = append([]uint32(nil), base.words...)
+		c.change(&tr)
+		if err := verify(pc, tr, len(base.links)); err == nil {
+			t.Errorf("%s: accepted", c.name)
+		} else {
+			t.Logf("%s: %v", c.name, err)
+		}
+	}
+}
+
+// TestVerifyRefusesCASP: verify refuses a CASP checked or tested aligned
+// for fewer bytes than its pair, or naming the address's register.
+func TestVerifyRefusesCASP(t *testing.T) {
+	withLSE(t)
+	// casp x2, x3, x4, x5, [x0]; svc #0
+	const pc = 0x401000
+	base := translateBlock(pc, []uint32{0x48227c04, 0xd4000001})
+	if err := verify(pc, base, len(base.links)); err != nil {
+		t.Fatalf("the unchanged block: %v", err)
+	}
+	isCASP := func(w uint32) bool { return w&0xbfa07c00 == 0x08207c00 }
+	at := func(tr translation, match func(uint32) bool) int {
+		for i, w := range tr.words {
+			if match(w) {
+				return i
+			}
+		}
+		t.Fatal("no such word")
+		return -1
+	}
+	for _, c := range []struct {
+		name   string
+		change func(tr *translation)
+	}{
+		{"a CASP tested aligned to 8 bytes", func(tr *translation) {
+			tr.words[at(*tr, func(w uint32) bool { return w == wAlign[4] })] = wAlign[3]
+		}},
+		{"a CASP whose pair is x16, x17", func(tr *translation) {
+			i := at(*tr, isCASP)
+			tr.words[i] = tr.words[i]&^(31<<16) | 16<<16
+		}},
+		{"a CASP storing x17", func(tr *translation) {
+			i := at(*tr, isCASP)
+			tr.words[i] = tr.words[i]&^31 | 16
+		}},
+	} {
+		tr := base
+		tr.words = append([]uint32(nil), base.words...)
+		c.change(&tr)
+		if err := verify(pc, tr, len(base.links)); err == nil {
+			t.Errorf("%s: accepted", c.name)
+		} else {
+			t.Logf("%s: %v", c.name, err)
+		}
+	}
+	// caspa w14, w15, w12, w13, [x10]: of W registers, 8 bytes; as of X
+	// registers, 16 bytes it was checked and tested aligned for 8 of.
+	w := translateBlock(pc, []uint32{0x086e7d4c, 0xd4000001})
+	if err := verify(pc, w, len(w.links)); err != nil {
+		t.Fatalf("the unchanged block of W registers: %v", err)
+	}
+	w.words = append([]uint32(nil), w.words...)
+	i := at(w, isCASP)
+	w.words[i] |= 1 << 30
+	if err := verify(pc, w, len(w.links)); err == nil {
+		t.Error("a CASP wider than its check: accepted")
+	} else {
+		t.Logf("a CASP wider than its check: %v", err)
 	}
 }

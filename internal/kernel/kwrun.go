@@ -84,7 +84,7 @@ func newGuestCPU(c *vcpu) (*guestCPU, error) {
 		if k.translators != nil {
 			newCPU = k.translators.NewCPU
 		}
-		if tr, err := newCPU(); err == nil {
+		if tr, err := newCPU(k.cfg.CodeMemoryBytes); err == nil {
 			g.tr = tr
 		}
 	}

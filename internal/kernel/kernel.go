@@ -56,9 +56,14 @@ type Config struct {
 	// BasicBlockJIT runs the guest's code translated, a basic block at
 	// a time, to host code (package translate, kwrun.go) in place of
 	// kwemu's interpreter; kwemu's own JIT is then off (JIT does not take
-	// effect). It takes effect only where package translate runs: arm64 on
-	// Linux and macOS.
+	// effect). It takes effect only where package translate runs: amd64
+	// and arm64 on Linux and macOS.
 	BasicBlockJIT bool
+	// CodeMemoryBytes is what BasicBlockJIT's translations may use on
+	// each CPU: their code, block records, link slots and tables
+	// (translate.New; 0: translate.DefaultCodeMemory). Past it the oldest
+	// go.
+	CodeMemoryBytes int64
 	// CPUs is how many CPUs the guest has, at most MaxCPUs; 0 is one. The
 	// kernel brings them up itself, after boot.
 	CPUs int

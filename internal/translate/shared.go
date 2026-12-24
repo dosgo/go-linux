@@ -45,10 +45,10 @@ const sharedPages = 256
 // NewShared returns the Shared of a guest with several CPUs.
 func NewShared() *Shared { return &Shared{} }
 
-// NewCPU returns the translator of one of s's CPUs, or an error where
-// translated code cannot run.
-func (s *Shared) NewCPU() (*CPU, error) {
-	c, err := New()
+// NewCPU returns the translator of one of s's CPUs, with codeMemory as
+// New takes it, or an error where translated code cannot run.
+func (s *Shared) NewCPU(codeMemory int64) (*CPU, error) {
+	c, err := New(codeMemory)
 	if err != nil {
 		return nil, err
 	}

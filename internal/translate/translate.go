@@ -44,9 +44,21 @@ const (
 	stubBudget          // x17 = the block's host address: exitBudget
 	stubLoopIRQ         // x17 = the block's host address: exitLoopIRQ
 	stubMiss            // x17 = an access's host address: exitMiss
-	stubFPLoad          // x17 = return address: the guest's FPCR and FPSR into the host's
+	stubFPLoad          // x17 (amd64: rdx) = return address: the guest's FPCR and FPSR into the host's
 	stubStep            // x17 = a site of an instruction for Go to run: exitStep
 	stubUnlinked        // x17 = a link slot: dispatch to its pc and link it
+	// amd64 only (x86stubs.go), rdx = return address: MXCSR kept in the
+	// state with its flags cleared; rounding toward zero; back to the
+	// kept one with eax's flags added; and eax = its flags.
+	stubFPSave
+	stubFPRoundZero
+	stubFPDone
+	stubFPFlags
+	// stubCAS16 (amd64 only, rdx = return address): CASP of X registers,
+	// a 16-byte compare-and-swap at rdi + r8 (a checked page's write half
+	// and the offset in it) of rax:r10 with r9:r11; rax:rdx take what the
+	// memory held.
+	stubCAS16
 	// stubPageCache: the first of 12 (stubPageCacheOf), x16 = an access's
 	// address, x17 = its site, where it goes on with x17 its page, x27
 	// = its page cache: the TLB check, and the cache filled.
@@ -65,7 +77,7 @@ type builder struct {
 	// cold holds out-of-line code, emitted after the body: each is called
 	// with the word index its branch must reach.
 	cold  []coldCode
-	sites []uint32 // accesses: word index << 8 | instruction index
+	sites []uint32 // accesses: word index << 8 | instruction index (positions: isa.unit)
 	links []linkRef
 	pc    uint64 // the block's first instruction
 	n     int    // its instructions
@@ -81,15 +93,61 @@ type coldCode struct {
 	emit   func(b *builder)
 }
 
-// translation is the host code of the guest code at a pc.
+// translation is the host code of the guest code at a pc: words on an
+// arm64 host, code on an amd64 host (x86translate.go). Positions in it
+// (sites, links, refs) count words or bytes (isa.unit).
 type translation struct {
-	words []uint32 // host code
-	refs  []stubRef
-	n     int      // guest instructions; 0: the first one is kwemu's
-	sites []uint32 // its loads and stores (and meters): word index << 8 | instruction index
-	links []linkRef
+	words   []uint32 // arm64 host code
+	code    []byte   // amd64 host code
+	refs    []stubRef
+	x86Refs []x86Ref
+	n       int      // guest instructions; 0: the first one is kwemu's
+	sites   []uint32 // its loads and stores (and meters): position << 8 | instruction index
+	links   []linkRef
 	// metered: charged an instruction at a time (translateMetered).
 	metered bool
+}
+
+// size is the bytes of t's host code.
+func (t *translation) size() int {
+	if t.code != nil {
+		return len(t.code)
+	}
+	return 4 * len(t.words)
+}
+
+// copyCode gives t a copy of its code of its own, to patch.
+func (t *translation) copyCode() {
+	if t.code != nil {
+		t.code = append([]byte(nil), t.code...)
+		return
+	}
+	t.words = append([]uint32(nil), t.words...)
+}
+
+// isa is a host instruction set's translator: arm64ISA or amd64ISA
+// (host, by the build).
+type isa struct {
+	unit             int // bytes of a position in a translation
+	translateUpTo    func(pc uint64, insns []uint32, features uint64, cpus bool, start func(pc uint64) bool) translation
+	translateMetered func(pc uint64, insns []uint32, features uint64, cpus bool) translation
+	// verify checks a translation whose links may take the slots from
+	// lo to hi.
+	verify func(pc uint64, t translation, lo, hi int, metered bool) error
+	// patchLink writes link index x into the link at position at.
+	patchLink func(t *translation, at int, x uint32)
+}
+
+var arm64ISA = isa{
+	unit:             4,
+	translateUpTo:    translateUpTo,
+	translateMetered: translateMetered,
+	verify:           verifyIn,
+	patchLink: func(t *translation, at int, x uint32) {
+		// MOVZ x17, #x & 0xffff; MOVK x17, #x >> 16, LSL #16.
+		t.words[at] = t.words[at]&^(0xffff<<5) | (x&0xffff)<<5
+		t.words[at+1] = t.words[at+1]&^(0xffff<<5) | (x>>16)<<5
+	},
 }
 
 // linkRef is an exit to a pc other than the block's own start (that is
@@ -117,14 +175,14 @@ type linkRef struct {
 // translateBlock translates the guest instructions insns, which start
 // at pc and stay in one page.
 func translateBlock(pc uint64, insns []uint32) translation {
-	return translate(pc, insns, false, nil, false)
+	return translate(pc, insns, false, ISAKwemu, false, nil)
 }
 
 // translateUpTo is translateBlock that also ends the block before an
 // instruction at whose pc a block starts already (start), and links to
 // it: superblocks share their tails rather than copy them.
-func translateUpTo(pc uint64, insns []uint32, cpus bool, start func(pc uint64) bool) translation {
-	return translate(pc, insns, false, start, cpus)
+func translateUpTo(pc uint64, insns []uint32, features uint64, cpus bool, start func(pc uint64) bool) translation {
+	return translate(pc, insns, false, features, cpus, start)
 }
 
 // translateMetered translates the block at pc as translateBlock does,
@@ -134,14 +192,31 @@ func translateUpTo(pc uint64, insns []uint32, cpus bool, start func(pc uint64) b
 // fit the budget left, so that translated code retires exactly the
 // budget (KW_EV_BUDGET at exactly 0) where kwemu would otherwise run
 // the rest.
-func translateMetered(pc uint64, insns []uint32, cpus bool) translation {
-	return translate(pc, insns, true, nil, cpus)
+func translateMetered(pc uint64, insns []uint32, features uint64, cpus bool) translation {
+	return translate(pc, insns, true, features, cpus, nil)
 }
 
-// translate translates the block at pc for a guest with one CPU, or with
-// several (cpus; forCPUs).
-func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bool, cpus bool) translation {
-	var ds []insn
+// arm64Takes says whether the arm64 translator takes instruction i
+// (decoded): all but a CASP of a register pair that is not in its homes
+// (a host pair: an even register and the next), which it runs as it is.
+func arm64Takes(i insn) bool {
+	if i.op != opAtomic || !i.pair {
+		return true
+	}
+	for _, g := range []uint32{i.rm, i.rm + 1, i.rt, i.rt + 1} {
+		if g != 31 && home[g] != reg(g) {
+			return false
+		}
+	}
+	return true
+}
+
+// translate translates the instructions from pc on that it takes: those
+// decode takes, of the guest's features enabled, for a guest with one
+// CPU or with several (cpus; forCPUs).
+func translate(pc uint64, insns []uint32, metered bool, features uint64, cpus bool, start func(pc uint64) bool) translation {
+	var buf [maxBlock]insn
+	ds := buf[:0]
 	for _, w := range insns {
 		if len(ds) > 0 && start != nil && start(pc+4*uint64(len(ds))) {
 			break
@@ -150,7 +225,7 @@ func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bo
 		if cpus {
 			i = forCPUs(i)
 		}
-		if i.op == opFallback {
+		if i.op == opFallback || needs(i)&^features != 0 || !arm64Takes(i) {
 			break
 		}
 		ds = append(ds, i)
@@ -459,12 +534,16 @@ func (b *builder) insn(i insn) bool {
 		}
 	case opLoadStore:
 		b.loadStore(i)
+	case opVecStruct:
+		b.vecStruct(i)
 	case opDCZVA:
 		b.dcZVA(i)
 	case opExclusive:
 		b.exclusive(i)
 	case opCLREX:
 		b.closeMonitor()
+	case opAtomic:
+		b.atomic(i)
 	case opB:
 		target := b.insnPC() + uint64(i.off)
 		if i.link {
@@ -603,6 +682,12 @@ func (b *builder) loadStore(i insn) {
 			b.addConst(t0, base, i.imm)
 		}
 	}
+	if i.aligned && i.size > 0 {
+		b.a.andLowBits(t2, t0, i.size)
+		b.a.cbnz(true, t2, 0)
+		k := b.k
+		b.later(func(b *builder) { b.stepExit(k) })
+	}
 	// An offset that is no multiple of the bytes (a pair at a register's
 	// offset, an unaligned field) would fail the cache's alignment every
 	// time: the TLB checks it. (A post-index access is at the register's
@@ -625,6 +710,21 @@ func (b *builder) loadStore(i insn) {
 			if i.rt2 != 31 {
 				b.store(i.rt2, r2)
 			}
+		}
+	} else if i.aligned {
+		// LDAR, STLR: the host's own, at the host address (t1 with t0's
+		// offset in its page), for their ordering, which a guest with
+		// several CPUs sees (a store-release that a later load-acquire
+		// must not pass, and the accesses around each).
+		b.a.insertPageOffset(t1, t0)
+		r1, _ := b.dataRegs(i, t3, t3)
+		w := uint32(0x089ffc00) // STLR: size 001000 1 0 0 11111 1 11111 Rn Rt
+		if i.load {
+			w = 0x08dffc00 // LDAR
+		}
+		b.a.emit(w | i.size<<30 | uint32(t1)<<5 | uint32(r1))
+		if i.load && i.rt != 31 {
+			b.store(i.rt, r1)
 		}
 	} else {
 		// The offset in the page apart (it depends on t0 only, so the
@@ -776,6 +876,52 @@ func (b *builder) exclusive(i insn) {
 	b.status(i.rm, 1)
 	b.closeMonitor()
 	b.a.patch(done, b.a.pos())
+}
+
+// atomic emits an LSE atomic memory operation (LD<op>, SWP) or CAS as
+// the host's own instruction on the guest's memory, which on one CPU
+// does what kwemu does (lse.zig): the address must be aligned to the
+// access's bytes (else Go runs it, stepExit: kwemu refuses it), every
+// form needs write permission (the TLB's write half), and the exclusive
+// monitor stays as it is. Rs and Rt are read before anything is written,
+// so that Rs = Rt works as kwemu's; 31 is XZR in both.
+func (b *builder) atomic(i insn) {
+	b.addConst(t0, b.load(i.rn, t3), 0)
+	bits, total := i.size, int64(1)<<i.size
+	if i.pair {
+		bits, total = bits+1, total*2
+	}
+	if bits > 0 {
+		b.a.andLowBits(t2, t0, bits)
+		b.a.cbnz(true, t2, 0)
+		k := b.k
+		b.later(func(b *builder) { b.stepExit(k) })
+	}
+	b.tlbCheck(true, total)
+	b.a.insertPageOffset(t1, t0)
+	if i.pair {
+		// CASP of registers in their homes (arm64Takes), as they are.
+		b.a.emit(i.word&^(0x1f<<5) | uint32(t1)<<5)
+		return
+	}
+	operand := func(g uint32, s reg, read bool) reg {
+		switch {
+		case g == 31:
+			return zr
+		case read:
+			return b.load(g, s)
+		}
+		return dest(g, s)
+	}
+	rs := operand(i.rm, t2, true)
+	rt := operand(i.rt, t3, i.cas)
+	b.a.emit(i.word&^(0x1f<<16|0x1f<<5|0x1f) | uint32(rs)<<16 | uint32(t1)<<5 | uint32(rt))
+	switch {
+	case i.cas && i.rm != 31:
+		b.store(i.rm, rs)
+	case !i.cas && i.rt != 31:
+		b.store(i.rt, rt)
+	}
 }
 
 // status sets Ws, an exclusive store's status.

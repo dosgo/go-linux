@@ -2,6 +2,7 @@ package translate
 
 import (
 	"encoding/binary"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -27,11 +28,18 @@ const (
 
 func newMachine(t *testing.T) *machine {
 	t.Helper()
-	c, err := New()
+	return newMachineOf(t, 8<<20)
+}
+
+// newMachineOf returns a machine of size bytes of memory.
+func newMachineOf(t *testing.T, size int) *machine {
+	t.Helper()
+	c, err := New(0)
 	if err != nil {
 		t.Skip(err)
 	}
-	m := &machine{t: t, mem: make([]byte, 8<<20), cpu: c, next: testPages}
+	c.features = ISAKwemu // no kwemu to learn them from (TestFeaturesLearnedFromKwemu)
+	m := &machine{t: t, mem: make([]byte, size), cpu: c, next: testPages}
 	le := binary.LittleEndian
 	le.PutUint64(m.mem[testCPU+cpuPGD:], testRoot)
 	le.PutUint64(m.mem[testCPU+cpuIRQ:], testIRQ)
@@ -187,13 +195,13 @@ func TestLinkedBlocks(t *testing.T) {
 	}
 	unlinked := uint64(m.cpu.arena.stubs[stubUnlinked])
 	linked := 0
-	for i := range m.cpu.nlinks {
+	for i := range m.cpu.chunks[0].nlinks {
 		if m.cpu.st.links[i][0] != unlinked {
 			linked++
 		}
 	}
 	if linked < 2 {
-		t.Errorf("%d of %d link slots linked", linked, m.cpu.nlinks)
+		t.Errorf("%d of %d link slots linked", linked, m.cpu.chunks[0].nlinks)
 	}
 	if st := m.cpu.Stats(); st.Lookups > 10 {
 		t.Errorf("%d returns to Go for a block: the loop did not run linked", st.Lookups)
@@ -342,10 +350,10 @@ func TestLinksAcrossAnArenaReset(t *testing.T) {
 		}
 	}
 	run(0x00, 2)
-	m.cpu.arena.fill()
+	m.cpu.evictFirstNext()
 	run(0x10, 1)
-	if m.cpu.stats.Resets != 1 {
-		t.Fatalf("%d arena resets; want 1", m.cpu.stats.Resets)
+	if m.cpu.stats.Evictions != 1 {
+		t.Fatalf("%d chunks emptied; want 1", m.cpu.stats.Evictions)
 	}
 	run(0x30, 2)
 	run(0x50, 2)
@@ -791,17 +799,18 @@ func TestRecordsWithoutCodeDoNotPileUp(t *testing.T) {
 
 // Code that runs at ever new addresses and starts with an instruction
 // kwemu runs leaves records without code, which take no arena space:
-// past maxBlocks of them the arena is reset all the same.
+// they count against the budget all the same, and past it, with no chunk
+// to empty, the arena is reset.
 func TestRecordsAreBounded(t *testing.T) {
-	if testing.Short() {
-		t.Skip("makes maxBlocks records")
-	}
-	m := newMachine(t)
+	const records = 40000
+	// Page tables for that many pages: a leaf table maps 512.
+	m := newMachineOf(t, 8<<20+records/512*pageSize)
+	m.cpu.budget = m.cpu.used() + records/2*recordBytes
 	p := m.page()
 	m.put(p, 0xd50b7520, 0xd4000001) // ic ivau, x0; svc #0
 	le := binary.LittleEndian
 	const base = 0x10000000
-	for i := range maxBlocks + 10 {
+	for i := range records {
 		va := uint64(base + i*pageSize)
 		m.mapPage(va, p, pteR|pteX)
 		m.hot(va)
@@ -811,8 +820,8 @@ func TestRecordsAreBounded(t *testing.T) {
 			t.Fatalf("at %#x: event %d; want a system call", va, ev)
 		}
 	}
-	if n := len(m.cpu.blocks); n > maxBlocks {
-		t.Errorf("%d block records; want at most %d", n, maxBlocks)
+	if u := m.cpu.used(); u > m.cpu.budget+recordBytes {
+		t.Errorf("the translations take %d bytes; want at most %d", u, m.cpu.budget)
 	}
 	if m.cpu.stats.Resets == 0 {
 		t.Error("no arena reset")
@@ -846,7 +855,7 @@ func TestFreeRecordsAcrossAnArenaReset(t *testing.T) {
 	if len(m.cpu.freeBlocks) == 0 {
 		t.Fatal("no free record: the test does not test what it says")
 	}
-	m.cpu.arena.fill() // the next block resets it
+	m.cpu.resetArena()
 	m.mapPage(vb, c, pteR|pteX)
 	if ev := runAt(vb); ev != evSyscall || m.reg(0) != 3 {
 		t.Fatalf("after the reset: event %d, x0 %d; want a system call with x0 3", ev, m.reg(0))
@@ -1166,6 +1175,9 @@ func TestSuperblockCharge(t *testing.T) {
 // a page mapped anew after FlushRange (not the cache's old one), and an
 // address no page holds (-1) is a fault, not a hit of an empty cache.
 func TestPageCache(t *testing.T) {
+	if host.unit != arm64ISA.unit {
+		t.Skip("the amd64 translator has no page caches")
+	}
 	le := binary.LittleEndian
 	const va, data = 0x400000, 0x600000
 	m := newMachine(t)
@@ -1517,6 +1529,92 @@ func TestEntryThatStopsAtOnceUntagsThePC(t *testing.T) {
 		}, func() {})
 		if pc := le.Uint64(m.mem[testRegs+regsPC:]); pc != 0x400000 {
 			t.Errorf("%s: pc %#x after kw_run; want %#x", name, pc, 0x400000)
+		}
+	}
+}
+
+// On several CPUs, once the guest's LSE is known, a CASP of X registers
+// that translated code does not run is Go's, never kwemu's (whose
+// 16-byte compare-and-swap is two 8-byte ones under a lock of its own,
+// which the host's does not take); on one CPU, or before LSE is known,
+// kwemu's.
+func TestCASPOfXRegistersOutsideTranslatedCode(t *testing.T) {
+	le := binary.LittleEndian
+	const va, data = 0x400000, 0x600000
+	const casp = 0x4866fc04 // caspal x6, x7, x4, x5, [x0]
+	for _, c := range []struct {
+		name     string
+		cpus     bool
+		features uint64
+		addr     uint64 // x0's offset in the data page
+		held     [2]uint64
+		goRuns   bool
+	}{
+		{"equal", true, ISAKwemu, 16, [2]uint64{0x11, 0x22}, true},
+		{"unequal low", true, ISAKwemu, 16, [2]uint64{0x10, 0x22}, true},
+		{"unequal high", true, ISAKwemu, 16, [2]uint64{0x11, 0x23}, true},
+		{"not aligned", true, ISAKwemu, 8, [2]uint64{0x11, 0x22}, false},
+		{"one CPU", false, ISAKwemu, 16, [2]uint64{0x11, 0x22}, false},
+		{"LSE not known", true, ISAKwemu &^ ISALSE, 16, [2]uint64{0x11, 0x22}, false},
+	} {
+		m := newMachine(t)
+		if c.cpus {
+			m.cpu.shared = NewShared()
+		}
+		m.cpu.features = c.features
+		code, d := m.page(), m.page()
+		m.put(code, casp, 0xd4000001) // casp; svc #0
+		m.mapPage(va, code, pteR|pteX)
+		m.mapPage(data, d, pteR|pteW)
+		le.PutUint64(m.mem[d+c.addr:], c.held[0])
+		le.PutUint64(m.mem[d+c.addr+8:], c.held[1])
+		for g, v := range map[int]uint64{0: data + c.addr, 4: 0x33, 5: 0x44, 6: 0x11, 7: 0x22} {
+			le.PutUint64(m.mem[testRegs+8*g:], v)
+		}
+		le.PutUint64(m.mem[testRegs+regsPC:], va)
+		le.PutUint64(m.mem[testCPU+cpuBudget:], 100)
+		asked := false
+		ev := m.cpu.Run(m.mem, testCPU, testRegs, func() uint32 {
+			pc := le.Uint64(m.mem[testRegs+regsPC:])
+			if pc == va {
+				asked = true
+				return 5 // stand-in: KW_EV_MISALIGNED, nothing retired
+			}
+			return evSyscall
+		}, func() {})
+		if asked == c.goRuns {
+			t.Errorf("%s: kwemu asked %v, want %v", c.name, asked, !c.goRuns)
+			continue
+		}
+		if !c.goRuns {
+			continue
+		}
+		want := c.held
+		if c.held == [2]uint64{0x11, 0x22} {
+			want = [2]uint64{0x33, 0x44}
+		}
+		got := [2]uint64{le.Uint64(m.mem[d+c.addr:]), le.Uint64(m.mem[d+c.addr+8:])}
+		if ev != evSyscall || got != want || m.reg(6) != c.held[0] || m.reg(7) != c.held[1] || le.Uint64(m.mem[testRegs+regsPC:]) != va+4 {
+			t.Errorf("%s: event %d, memory %#x, x6 x7 %#x %#x, pc %#x; want a system call, %#x, %#x %#x, %#x",
+				c.name, ev, got, m.reg(6), m.reg(7), le.Uint64(m.mem[testRegs+regsPC:]), want, c.held[0], c.held[1], uint64(va+4))
+		}
+	}
+}
+
+// Stats.Add adds every counter.
+func TestStatsAddAddsEveryCounter(t *testing.T) {
+	var o Stats
+	v := reflect.ValueOf(&o).Elem()
+	for k := range v.NumField() {
+		v.Field(k).SetInt(int64(k + 1))
+	}
+	var s Stats
+	s.Add(o)
+	s.Add(o)
+	got := reflect.ValueOf(s)
+	for k := range got.NumField() {
+		if n := got.Field(k).Int(); n != 2*int64(k+1) {
+			t.Errorf("%s: %d after adding %d twice", got.Type().Field(k).Name, n, k+1)
 		}
 	}
 }

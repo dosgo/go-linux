@@ -300,6 +300,7 @@ func run(args []string) int {
 	workdir := flags.String("w", "", "working directory (default: the image's)")
 	user := flags.String("u", "", "user (default: the image's)")
 	memory := flags.Uint64("m", 512, "memory of the machine in MiB")
+	jit := flags.String("jit", "none", "compile the guest's code to native code: none, basicblock (amd64 and arm64 Linux and macOS hosts) or region (arm64 ones)")
 	cpus := flags.Float64("cpus", 1, fmt.Sprintf("processor time of the machine, in processors, up to %d: 1.5 is two processors that may run 1.5 processors' time together", linux.MaxCPUs))
 	entrypoint := flags.String("entrypoint", "", "run this program instead of the image's entrypoint")
 	terminal := flags.Bool("t", false, "run the program on a terminal, for a shell or another program that is used by hand")
@@ -321,6 +322,15 @@ func run(args []string) int {
 	config := linux.Config{
 		Process: linux.ProcessConfig{Env: env, WorkDir: *workdir, User: *user},
 		Limits:  linux.Limits{MemoryBytes: *memory << 20, CPUs: *cpus},
+	}
+	switch *jit {
+	case "none":
+	case "basicblock":
+		config.CPU.JIT = linux.BasicBlockJIT
+	case "region":
+		config.CPU.JIT = linux.RegionJIT
+	default:
+		return fail(fmt.Errorf("-jit %s: not one of none, basicblock, region", *jit))
 	}
 	for _, spec := range allow {
 		rule, err := allowRule(spec)

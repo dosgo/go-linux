@@ -82,6 +82,18 @@ type CPUConfig struct {
 	// JIT is how the guest's code is compiled to native code of the
 	// host, if at all. The zero value, NoJIT, interprets it.
 	JIT JIT
+	// CodeMemoryBytes bounds the memory BasicBlockJIT's translations of
+	// the guest's code take on each of its processors (Count): the
+	// native code and what it needs to find and link it (block records,
+	// link slots, tables). Each processor's is reserved as the machine's
+	// address space, used as the guest runs code, and not counted in
+	// Limits.MemoryBytes. When it is full, the oldest translations (a
+	// 32 MiB part of the code) are dropped and their memory given back,
+	// and made again if the guest runs that code again, so that no guest
+	// can make the JIT take more. The zero value is
+	// DefaultCodeMemoryBytes; it is rounded down to 32 MiB, from 64 MiB
+	// to 1 GiB.
+	CodeMemoryBytes int64
 	// Count is how many processors the guest has, from 1 to MaxCPUs; 0
 	// is as many as Limits.CPUs takes (two for 1.5), or one without that
 	// limit. Each runs on a goroutine of its own, so a guest with
@@ -93,14 +105,22 @@ type CPUConfig struct {
 	Count int
 }
 
+// DefaultCodeMemoryBytes is the memory BasicBlockJIT's translations take
+// at most on each processor when CPUConfig.CodeMemoryBytes is 0.
+const DefaultCodeMemoryBytes = 256 << 20
+
+// maxCodeMemoryBytes is the most CPUConfig.CodeMemoryBytes takes.
+const maxCodeMemoryBytes = 1 << 30
+
 // MaxCPUs is the most processors a machine has (CPUConfig.Count).
 const MaxCPUs = kernel.MaxCPUs
 
 // JIT is a way of compiling the guest's code to native code of the
 // host while it runs. Either maps executable memory into this process,
-// and compiles code the guest chooses. Either takes effect on arm64
-// Linux and macOS, in a process that may map memory executable;
-// elsewhere the processor stays on its interpreter.
+// and compiles code the guest chooses. Either takes effect on Linux and
+// macOS, in a process that may map memory executable, BasicBlockJIT on
+// amd64 and arm64 and RegionJIT on arm64; elsewhere the processor stays
+// on its interpreter.
 type JIT int
 
 const (
@@ -125,14 +145,16 @@ const (
 	// instructions), and runs the guest's code from those translations;
 	// the processor interprets code that has run less, and the
 	// instructions the translator leaves to it (vector arithmetic, LSE
-	// atomics and other rare ones). The guest's processor is arm64 too:
-	// most instructions are copied, with their memory accesses checked
-	// against the guest's page tables (through a TLB, and for accesses
-	// through the registers that hold long-lived pointers, the page the
-	// access before found), and branches within a page go from block to
-	// block. CPU-bound
-	// programs run about 4 to 13 times as fast, and starting one about 1.4
-	// times. Every translation is proved safe on its machine code before
+	// atomics on a host without them, and other rare ones). On an arm64
+	// host most instructions are copied, with their memory accesses
+	// checked against the guest's page tables (through a TLB, and for
+	// accesses through the registers that hold long-lived pointers, the
+	// page the access before found), and branches within a page go from
+	// block to block; CPU-bound programs run about 4 to 13 times as
+	// fast, and starting one about 1.4 times. On an amd64 host the
+	// integer instructions, branches, loads and stores are translated to
+	// x86-64 code, with the same checks; floating-point arithmetic,
+	// atomics and exclusive accesses are interpreted there for now. Every translation is proved safe on its machine code before
 	// it runs (each memory access through a check of the guest's page
 	// tables with the right permission, each branch within the block or
 	// to the runtime's entry points, and a return to Go within a bounded
@@ -141,8 +163,9 @@ const (
 	// memory even while the processor speculates past a mispredicted
 	// check (Spectre variant 1): it adds its offset within a page to the
 	// host address of a page of the guest's memory (or of the unmapped
-	// page at address 0), reaching at most the few bytes just past it. Mispredicted branch targets (variant 2) are
-	// left to the processor's and the operating system's defenses.
+	// page at address 0), reaching at most the few bytes just past it.
+	// Mispredicted branch targets (variant 2) are left to the
+	// processor's and the operating system's defenses.
 	BasicBlockJIT
 )
 
@@ -412,6 +435,9 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	default:
 		return nil, fmt.Errorf("linux: unknown CPUConfig.JIT %v", config.CPU.JIT)
 	}
+	if b := config.CPU.CodeMemoryBytes; b < 0 || b > maxCodeMemoryBytes {
+		return nil, fmt.Errorf("linux: CPUConfig.CodeMemoryBytes %d is not between 0 and %d", b, maxCodeMemoryBytes)
+	}
 	if config.CPU.Count < 0 || config.CPU.Count > MaxCPUs {
 		return nil, fmt.Errorf("linux: CPUConfig.Count %d is not 1 to %d", config.CPU.Count, MaxCPUs)
 	}
@@ -428,6 +454,7 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 		MemoryBytes:        config.Limits.MemoryBytes,
 		JIT:                config.CPU.JIT == RegionJIT,
 		BasicBlockJIT:      config.CPU.JIT == BasicBlockJIT,
+		CodeMemoryBytes:    config.CPU.CodeMemoryBytes,
 		CPUs:               count,
 		CPULimit:           config.Limits.CPUs,
 		RandomizeAddresses: config.System.RandomizeAddresses,

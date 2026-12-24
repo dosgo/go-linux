@@ -35,11 +35,11 @@ package translate
 //	              pc, two ways a set (index and index ^ jumpWay); the tag
 //	              is pc XOR the epoch (miscEpoch), so that a new epoch
 //	              empties the cache at once
+//	linkedOffset  the addresses of the slots the unlinked stub linked
+//	              since Go took its notes (miscLinked), linkedRing of them
 //	linksOffset   the link slots: maxLinks of {the address a link goes to,
 //	              its pc}, a link's slot read as [x25, x17, LSL #3] with
 //	              x17 = linkIndex(slot)
-//	linkedOffset  the addresses of the slots the unlinked stub linked
-//	              since Go took its notes (miscLinked), linkedRing of them
 //
 // The guest's V registers stay in struct kw_regs, at the host address
 // miscVRegs; translated code keeps them in the host's V0-V31.
@@ -87,14 +87,19 @@ const (
 	miscVRegs           // host address of struct kw_regs's V registers
 	miscLinkSlot        // the unlinked stub's slot
 	miscLinked          // the slots the unlinked stub linked since Go took its notes (state.linked; CPU.drainLinked), linkedRing if more
-	miscHostFPCR        // the host's FPCR and FPSR while translated code runs
+	miscHostFPCR        // the host's FPCR and FPSR (amd64: its MXCSR) while translated code runs
 	miscHostFPSR
 	miscFPState  // 1: the guest's FPCR and FPSR are in the host's (stubFPLoad)
 	miscResvAddr // the exclusive monitor (opExclusive): its address, ^0 when closed
 	miscResvSize // and its bytes
 	miscPCReturn // stubPageCache: where to go on (x17 as it was called)
 	miscPCSlot   // and the page cache it fills
-	miscCount    = 32
+	// The amd64 translator's MXCSR (x86stubs.go): stubFPSave's copy,
+	// which blocks never write, and where MXCSR is stored to be read or
+	// put to be loaded.
+	miscMXCSRSave
+	miscMXCSRTmp
+	miscCount = 32
 )
 
 const (
@@ -102,13 +107,22 @@ const (
 	tlbBits      = 10
 	tlbSets      = 1 << tlbBits
 	jumpOffset   = tlbOffset + tlbSets*64
-	jumpBits     = 14
+	jumpBits     = 16
 	jumpEntries  = 1 << jumpBits
-	linksOffset  = jumpOffset + jumpEntries*16 // the link slots
-	maxLinks     = 1 << 17
-	linkedOffset = linksOffset + maxLinks*16 // the slots linked since Go took its notes
+	linkedOffset = jumpOffset + jumpEntries*16 // the slots linked since Go took its notes
 	linkedBits   = 12
 	linkedRing   = 1 << linkedBits
+	linksOffset  = linkedOffset + linkedRing*8 // the link slots
+	// maxLinks: the slots of every chunk (chunks.go): chunk k has
+	// slotsPerChunk from k*slotsPerChunk on.
+	maxLinks = maxChunks * slotsPerChunk
+	// A link takes a slot and at least linkCodeBytes of its chunk, so
+	// that a chunk is full before its slots are. On arm64 its own code
+	// is 16 bytes (translate.go, jumpTo: MOVZ, MOVK, LDR, BR); on amd64
+	// 9 (MOV ECX, JMP [r15 + rcx*8]), but each comes with more of its
+	// own: a block's end with the block's charge (10 bytes or more), a
+	// conditional branch's side exit with its test and Jcc (9 or more).
+	linkCodeBytes = 16
 )
 
 // Why translated code returned, and what miscPC holds then.
@@ -132,10 +146,10 @@ type state struct {
 	jump   [jumpEntries][2]uint64
 	// links are the link slots (translate.go, linkRef): zero pages until
 	// slots take them, so that only the slots in use cost memory.
-	links [maxLinks][2]uint64
 	// linked are the addresses of the slots the unlinked stub linked
 	// since Go took its notes, the first linkedRing of them (miscLinked).
 	linked [linkedRing]uint64
+	links  [maxLinks][2]uint64
 }
 
 const invalidTag = ^uint64(0)

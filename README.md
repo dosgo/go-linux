@@ -34,11 +34,11 @@ are ordinary Linux programs for arm64.
   program, 50 ms on an OCI image; a snapshot of a running machine
   restores in 2 to 3 ms, and a PostgreSQL restored from one takes
   connections 46 ms later.
-- **JIT.** Two opt-in JITs compile the guest's code to native code on
-  arm64 hosts: `BasicBlockJIT` translates each basic block once it has
-  run a few times (a shell loop 12.8 times as fast, `sha256sum` 12
-  times), and `RegionJIT` compiles regions of hot code through
-  WebAssembly (2.1 and 6 times). Both prove each piece of code they
+- **JIT.** Two opt-in JITs compile the guest's code to native code:
+  `BasicBlockJIT` translates each basic block once it has run a few
+  times, to arm64 or x86-64 code (on an arm64 host a shell loop 12.8
+  times as fast, `sha256sum` 12 times), and `RegionJIT` compiles regions
+  of hot code through WebAssembly on arm64 hosts (2.1 and 6 times). Both prove each piece of code they
   make on its machine code, to keep its memory accesses in the guest's
   memory and its branches in its code, before it runs.
 - **Docker compatible.** OCI images from any registry or from `docker
@@ -63,7 +63,7 @@ are ordinary Linux programs for arm64.
 | Host systems | macOS, Linux, and Windows in part (see Requirements); amd64 and arm64 | Linux (macOS and Windows through a Linux VM) | Linux | Linux |
 | Kernel of the workload | its own Linux, in the process | the host's | gVisor's own, a reimplementation of Linux's system calls in user space | its own Linux, in a VM |
 | Isolation | a machine of its own; nothing of the host but what the `Config` grants | namespaces, cgroups, seccomp | system calls answered by a user-space kernel | hardware virtualization |
-| Workload's processor | emulated arm64, on any host's processor (JIT opt-in on arm64 Linux and macOS hosts) | native | native | native |
+| Workload's processor | emulated arm64, on any host's processor (JIT opt-in on amd64 and arm64 Linux and macOS hosts) | native | native | native |
 | Images | OCI, linux/arm64 | OCI | OCI | a root file system image |
 | One self-contained binary | yes, with the image embedded | no | no | no |
 
@@ -244,6 +244,7 @@ golinux run -e GREETING=hi alpine:3.22 sh -c 'echo "$GREETING from $(cat /etc/al
 golinux run -p 6379:6379 redis:7-alpine
 golinux run --allow example.com:80 alpine:3.22 wget -qO- http://example.com
 golinux run -v "$PWD":/work -w /work python:3.13-alpine python3 script.py
+golinux run -jit basicblock python:3.13-alpine python3 -c 'print(sum(range(10**7)))'  # with a JIT (Config.CPU.JIT)
 golinux run --cpus 1.5 -m 1024 alpine:3.22 nproc  # one and a half processors' time (on two), 1 GiB of memory
 golinux save -o redis.img redis:7-alpine          # one file for a program to embed (oci.Read)
 ```
@@ -308,7 +309,7 @@ itself. Each field gives it one thing:
 | `Programs` | Go functions of the host that run as processes of the guest |
 | `Process` | the environment, working directory and user of its programs |
 | `Limits` | memory, the processors' time (`CPUs`), a time limit and an output limit for `Exec`, the number of host programs at once |
-| `CPU` | `JIT`: how the guest's code is compiled to native code: `NoJIT` (the default), `RegionJIT` or `BasicBlockJIT` (arm64 Linux and macOS); `Count`: how many processors the guest has, 1 to 16 (by default `Limits.CPUs` rounded up, or 1 without that limit) |
+| `CPU` | `JIT`: how the guest's code is compiled to native code: `NoJIT` (the default), `RegionJIT` (arm64 Linux and macOS) or `BasicBlockJIT` (amd64 and arm64 Linux and macOS); `CodeMemoryBytes`: the memory `BasicBlockJIT`'s translations take at most (256 MiB by default; past it the oldest are dropped); `Count`: how many processors the guest has, 1 to 16 (by default `Limits.CPUs` rounded up, or 1 without that limit) |
 | `System` | how the guest's system boots: `RandomizeAddresses`, the processes' address space layout randomization (off by default) |
 
 `Mounts`, `Network` and `Programs` are the only ways a machine reaches
@@ -394,15 +395,24 @@ are off by default, since they map executable memory into the process
 and compile code the guest chooses.
 
 - `BasicBlockJIT` translates each basic block of the guest's code
-  (straight-line code up to a branch) once it has run four times; the
-  guest's processor is arm64 like the host's, so most instructions are
-  copied, with their memory accesses checked against the guest's page
-  tables, and branches within a page are linked block to block. A shell
+  (straight-line code up to a branch) once it has run four times, and
+  branches within a page are linked block to block. On an arm64 host,
+  whose processor is the guest's, most instructions are copied, with
+  their memory accesses checked against the guest's page tables: a shell
   loop ran 12.8 times as fast, `sort` 4.1 times, `sha256sum` 12 times,
   starting a program 1.4 times, and writing and reading a 32 MiB file
-  1.1 times (after its first runs, which translate). Floating-point and
-  vector arithmetic and atomics are still interpreted. Each translation
-  is proved on its machine code before it runs: every memory access goes
+  1.1 times (after its first runs, which translate). On an amd64 host
+  each instruction is translated to x86-64 code, vector ones to SSE or
+  to general registers: on a GitHub runner (AMD EPYC 7763) a shell loop
+  ran 4.9 times as fast, `sha256sum` 3.1 times and `gzip` 6.3 times.
+  Every instruction the emulator runs is translated but the system
+  instructions without a fixed value (the counter `CNTVCT_EL0` among
+  them), the forms the architecture leaves unpredictable, which
+  compilers do not emit, on an amd64 host those whose x86-64
+  counterparts its processor lacks (FMA, AES-NI, PCLMULQDQ), and on an
+  arm64 host whose FJCVTZS is not the architecture's, FJCVTZS. Each
+  translation is proved on its machine code before it runs: every memory
+  access goes
   through a check of the guest's page tables with the right permission,
   every branch stays in the block or goes to the runtime's entry points,
   and every loop charges the instruction budget. As with `RegionJIT`, a

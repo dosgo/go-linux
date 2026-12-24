@@ -28,6 +28,8 @@ const (
 	opDCZVA               // DC ZVA, Xt: zero 64 bytes
 	opExclusive           // LDXR, LDAXR, STXR, STLXR, and their pairs (rm: the status register)
 	opCLREX               // CLREX: close the exclusive monitor
+	opAtomic              // LSE: LD<op>, SWP (rm: Rs), CAS (cas; rm: Rs)
+	opVecStruct           // AdvSIMD load and store structures (vecstruct.go; rn, rm, load)
 	opBarrier             // DMB, DSB on several CPUs: DMB ISH (translate, forCPUs)
 )
 
@@ -82,6 +84,13 @@ type insn struct {
 	load bool
 	pair bool
 	simd bool // the data registers are V registers
+	// aligned: an address that is no multiple of the access's bytes is
+	// kwemu's to refuse (LDAR, STLR).
+	aligned bool
+	// cas: opAtomic is a CAS (Rs the compare value and the result, Rt the
+	// new value; pair: CASP, of Rs, Rs+1 and Rt, Rt+1, size each's); else
+	// an atomic memory operation (Rt the result).
+	cas bool
 	// form: the bits of the host access instruction that say what it
 	// accesses: size<31:30>, V<26>, opc<23:22> for a single register;
 	// opc<31:30>, V<26>, L<22> for a pair.
@@ -108,6 +117,44 @@ const (
 	kwemuCTR   = 0x8444c004
 	kwemuDCZID = 4
 )
+
+// kwemuConstReg is the value kwemu gives an MRS of system register (op0
+// 3, op1, CRn, CRm, op2) that has one for EL0 and the same at every read
+// (its sysreg and idReg): TPIDRRO_EL0, CNTFRQ_EL0, MIDR_EL1, MPIDR_EL1,
+// REVIDR_EL1 and the ID space Linux emulates (CRn 0, CRm 2-15), but for
+// ID_AA64ISAR0_EL1 and ID_AA64ISAR1_EL1, which say what the kernel
+// enabled, and CNTVCT_EL0, the instructions retired so far: kwemu's.
+func kwemuConstReg(op1, crn, crm, op2 uint32) (uint64, bool) {
+	if op1 == 0 && crn == 0 && crm >= 2 {
+		switch [2]uint32{crm, op2} {
+		case [2]uint32{4, 0}: // ID_AA64PFR0_EL1: EL0 and EL1 AArch64 only
+			return 0x11, true
+		case [2]uint32{5, 0}: // ID_AA64DFR0_EL1
+			return 0x6, true
+		case [2]uint32{6, 0}, [2]uint32{6, 1}: // ID_AA64ISAR0_EL1, ID_AA64ISAR1_EL1 (JSCVT)
+			return 0, false
+		case [2]uint32{7, 0}: // ID_AA64MMFR0_EL1
+			return 0x0000_0111_ff00_0000, true
+		}
+		return 0, true
+	}
+	switch {
+	case op1 == 3 && crn == 13 && crm == 0 && op2 == 3: // TPIDRRO_EL0
+		return 0, true
+	case op1 == 3 && crn == 14 && crm == 0 && op2 == 0: // CNTFRQ_EL0
+		return 1_000_000_000, true
+	case op1 == 0 && crn == 0 && crm == 0 && op2 == 0: // MIDR_EL1
+		return 0x000f_0000, true
+	case op1 == 0 && crn == 0 && crm == 0 && op2 == 5: // MPIDR_EL1
+		return 0x8000_0000, true
+	case op1 == 0 && crn == 0 && crm == 0 && op2 == 6: // REVIDR_EL1
+		return 0, true
+	}
+	return 0, false
+}
+
+// isFJCVTZS says whether w is FJCVTZS Wd, Dn.
+func isFJCVTZS(w uint32) bool { return w&0xfffffc00 == 0x1e7e0000 }
 
 func bits(w uint32, hi, lo uint) uint32 { return w >> lo & (1<<(hi-lo+1) - 1) }
 
@@ -285,8 +332,10 @@ func decodeDPReg(i *insn) {
 		}
 		opcode := bits(w, 15, 10)
 		if bits(w, 30, 30) == 0 { // data processing (2 source)
-			switch opcode {
-			case 2, 3, 8, 9, 10, 11: // UDIV, SDIV, LSLV, LSRV, ASRV, RORV
+			switch {
+			case opcode == 2, opcode == 3, opcode >= 8 && opcode <= 11: // UDIV, SDIV, LSLV, LSRV, ASRV, RORV
+				i.copy(fRd, fRn, fRm)
+			case opcode >= 16 && opcode <= 23 && (sf == 1) == (opcode&3 == 3) && hostISA&ISACRC32 != 0: // CRC32B ... CRC32CX
 				i.copy(fRd, fRn, fRm)
 			}
 			return
@@ -325,6 +374,27 @@ func decodeSIMD(i *insn) {
 	if decodeFP(i) {
 		return
 	}
+	if s, ok := decodeCrypto(w); ok {
+		if hostISA&s.feature != 0 {
+			i.copy()
+		}
+		return
+	}
+	if s, ok := decodeAdv(w); ok {
+		switch s.op {
+		case advUmov, advSmov:
+			i.copy(fRd)
+		case advInsGen:
+			i.copy(fRn)
+		default:
+			i.copy()
+		}
+		return
+	}
+	if _, ok := decodeAdvFP(w); ok {
+		i.copy()
+		return
+	}
 	switch {
 	case w&0x9f20fc00 == 0x0e201c00: // AdvSIMD logical: AND, BIC, ORR, ORN, EOR, BSL, BIT, BIF
 		i.copy()
@@ -354,16 +424,41 @@ func decodeSIMD(i *insn) {
 // run on the host as kwemu runs them (with the guest's FPCR and FPSR in
 // the host's while translated code runs): arithmetic, comparisons,
 // conditional compare and select, rounding to integral, conversions
-// between the two precisions and to and from general registers, and FMOV.
-// Half precision, fixed point and later instructions (FJCVTZS, FRINT32)
-// are kwemu's. It says whether w is one; i.op is opCopy then.
+// between the two precisions (and to and from half precision), to and
+// from general registers and fixed point, and FMOV; and FJCVTZS (a
+// feature: ISAJSCVT). Half precision arithmetic and later instructions
+// (FRINT32) are kwemu's. It says whether w is one; i.op is opCopy then.
 func decodeFP(i *insn) bool {
 	w := i.word
 	ftype := bits(w, 23, 22)
 	switch {
+	case w&0x7f200000 == 0x1e000000: // conversion between FP and fixed point
+		if bits(w, 31, 31) == 0 && bits(w, 15, 10) < 32 || ftype > 1 {
+			return false // more fraction bits than a W register has; half precision
+		}
+		switch bits(w, 20, 16) {
+		case 0b00010, 0b00011: // SCVTF, UCVTF: general to FP
+			i.copy(fRn)
+		case 0b11000, 0b11001: // FCVTZS, FCVTZU: FP to general
+			i.copy(fRd)
+		default:
+			return false
+		}
+		return true
+	case w&0xff3e7c00 == 0x1e224000 && ftype != 2: // FCVT: opcode 0001 opc, opc the destination's type
+		if opc := bits(w, 16, 15); opc == ftype || opc == 2 {
+			return false // BFCVT (opc 10)
+		}
+		i.copy()
+		return true
 	case w&0x7f20fc00 == 0x1e200000: // conversion between FP and integer
 		rmode, opcode, sf := bits(w, 20, 19), bits(w, 18, 16), bits(w, 31, 31)
 		switch {
+		case isFJCVTZS(w):
+			if hostISA&ISAJSCVT == 0 {
+				return false
+			}
+			i.copy(fRd)
 		case ftype > 1 && !(ftype == 2 && sf == 1 && rmode == 1 && opcode >= 6):
 			return false // half precision; type 10 only for FMOV of the top 64 bits
 		case opcode <= 1: // FCVT{N,P,M,Z}{S,U}: FP to general
@@ -392,7 +487,6 @@ func decodeFP(i *insn) bool {
 	case w&0xff207c00 == 0x1e204000: // data-processing, one source
 		switch opcode := bits(w, 20, 15); {
 		case opcode <= 3: // FMOV, FABS, FNEG, FSQRT
-		case opcode == 4 && ftype == 1, opcode == 5 && ftype == 0: // FCVT between single and double
 		case opcode >= 8 && opcode <= 12, opcode == 14, opcode == 15: // FRINTN, P, M, Z, A, X, I
 		default:
 			return false
@@ -414,8 +508,10 @@ func decodeFP(i *insn) bool {
 
 // fpEnvWord says whether instruction w (one decode accepts) depends on
 // FPCR or sets FPSR's flags: floating-point arithmetic, comparisons,
-// conversions and rounding, and MRS and MSR of FPCR and FPSR. Moves of
-// bits (FMOV, FABS, FNEG, FCSEL, vector logic) do neither. A block runs
+// conversions and rounding, scalar and vector, MRS and MSR of FPCR and
+// FPSR, and the saturating AdvSIMD integer operations (QC). Moves of bits
+// (FMOV, FABS, FNEG, FCSEL, vector logic) and other integer operations do
+// neither. A block runs
 // such an instruction only with the guest's FPCR and FPSR in the host's
 // (stubFPLoad).
 func fpEnvWord(w uint32) bool {
@@ -423,7 +519,7 @@ func fpEnvWord(w uint32) bool {
 	case w&0xffffffc0 == 0xd53b4400, w&0xffffffc0 == 0xd51b4400: // MRS, MSR of FPCR, FPSR
 		return true
 	case w&0x7f20fc00 == 0x1e200000: // conversion between FP and integer
-		return bits(w, 18, 16) < 6 // not FMOV
+		return bits(w, 18, 16) < 6 || isFJCVTZS(w) // not FMOV
 	case w&0xff207c00 == 0x1e204000: // one source
 		return bits(w, 20, 15) > 2 // not FMOV, FABS, FNEG
 	case w&0xff200c00 == 0x1e200c00, w&0xff201fe0 == 0x1e201000: // FCSEL, FMOV (immediate)
@@ -431,8 +527,22 @@ func fpEnvWord(w uint32) bool {
 	case w&0x5f000000 == 0x1e000000, w&0x5f000000 == 0x1f000000: // other scalar FP (ftype checked by decodeFP)
 		return true
 	}
+	if s, ok := decodeAdv(w); ok {
+		return s.saturates() // FPSR.QC
+	}
+	if s, ok := decodeAdvFP(w); ok {
+		return s.envDependent()
+	}
 	return false
 }
+
+// hostISA is the optional features (ISAAES ...) whose instructions the
+// translator takes on this host: an arm64 host's own (hostisa_*_arm64.go),
+// which run them, and on an amd64 host those it computes (host_amd64.go):
+// the LSE atomics (reading, changing and writing the memory,
+// x86translate.go), CRC32 (x86dp.go) and the crypto instructions
+// (crypto.go). Set at start.
+var hostISA uint64
 
 // isExclusive says whether w is an instruction translated code and Go
 // run against the translator's exclusive monitor (opExclusive, opCLREX),
@@ -533,6 +643,12 @@ func decodeSystem(i *insn) {
 			r, i.constVal = sysConst, kwemuCTR
 		case l == 1 && op1 == 3 && crn == 0 && crm == 0 && op2 == 7:
 			r, i.constVal = sysConst, kwemuDCZID
+		case l == 1:
+			v, ok := kwemuConstReg(op1, crn, crm, op2)
+			if !ok {
+				return
+			}
+			r, i.constVal = sysConst, v
 		default:
 			return
 		}
@@ -549,13 +665,53 @@ func decodeSystem(i *insn) {
 func decodeLoadStore(i *insn) {
 	w := i.word
 	switch {
+	case w&0xbe000000 == 0x0c000000: // AdvSIMD load and store structures
+		if s, ok := decodeVecStruct(w); ok {
+			i.op, i.load, i.rn, i.rm = opVecStruct, s.load, s.rn, s.rm
+		}
 	case w&0x3f000000 == 0x08000000: // load/store exclusive, ordered
 		// LDXR, LDAXR, STXR, STLXR (o2 = 0, o1 = 0) and LDXP, LDAXP,
 		// STXP, STLXP (o1 = 1, a W or X pair), with Rt2 (where there is
-		// none) and a load's Rs 11111, as kwemu requires. LDAR, STLR, CAS
-		// and CASP are kwemu's: they leave the monitor alone.
+		// none) and a load's Rs 11111, as kwemu requires. CAS and CASP
+		// (opAtomic where the host has LSE) leave the monitor alone.
 		o2, l, o1 := bits(w, 23, 23), bits(w, 22, 22), bits(w, 21, 21)
 		size, rs, rt2 := bits(w, 31, 30), bits(w, 20, 16), bits(w, 14, 10)
+		if w&0x3fa07c00 == 0x08a07c00 { // CAS: size 001000 1 L 1 Rs o0 11111 Rn Rt
+			if hostISA&ISALSE != 0 {
+				i.op = opAtomic
+				i.cas = true
+				i.size = size
+				i.rm = rs
+				i.rn = bits(w, 9, 5)
+				i.rt = bits(w, 4, 0)
+			}
+			return
+		}
+		if o2 == 1 && o1 == 0 && bits(w, 15, 15) == 1 && rs == 31 && rt2 == 31 {
+			// LDAR, STLR and their byte, halfword and word forms: on the
+			// one CPU a plain load (zero-extending) or store at [Xn],
+			// which must be aligned to its bytes.
+			i.op = opLoadStore
+			i.load = l == 1
+			i.aligned = true
+			i.size = size
+			i.form = size<<30 | l<<22
+			i.mode = modeOffset
+			i.rn = bits(w, 9, 5)
+			i.rt = bits(w, 4, 0)
+			return
+		}
+		if w&0xbfa07c00 == 0x08207c00 { // CASP: 0 sz 001000 0 L 1 Rs o0 11111 Rn Rt, Rs and Rt even
+			if hostISA&ISALSE != 0 && rs&1 == 0 && bits(w, 4, 0)&1 == 0 {
+				i.op = opAtomic
+				i.cas, i.pair = true, true
+				i.size = 2 + bits(w, 30, 30) // of each register
+				i.rm = rs
+				i.rn = bits(w, 9, 5)
+				i.rt = bits(w, 4, 0)
+			}
+			return
+		}
 		if o2 != 0 || o1 == 1 && size < 2 || o1 == 0 && rt2 != 31 || l == 1 && rs != 31 {
 			return
 		}
@@ -607,6 +763,29 @@ func decodeLoadStore(i *insn) {
 		i.op = opLoadStore
 	case w&0x38000000 == 0x28000000: // load/store pair
 		decodePair(i)
+	case w&0x3f200c00 == 0x38200000: // atomic memory operations: size 111 0 00 A R 1 Rs o3 opc 00 Rn Rt
+		// LD<op> and SWP (o3 = 1, opc = 000); LDAPR (A 1, R 0, Rs 11111,
+		// o3 1, opc 100), which kwemu runs as LDAR without a feature; the
+		// rest of the o3 = 1 space (ST64B, the RCW forms) is kwemu's.
+		if w&0x3ffffc00 == 0x38bfc000 { // LDAPR: an LDAR's ordering is stronger than it needs
+			i.op = opLoadStore
+			i.load = true
+			i.aligned = true
+			i.size = bits(w, 31, 30)
+			i.form = i.size<<30 | 1<<22
+			i.mode = modeOffset
+			i.rn = bits(w, 9, 5)
+			i.rt = bits(w, 4, 0)
+			return
+		}
+		if hostISA&ISALSE == 0 || bits(w, 15, 15) == 1 && bits(w, 14, 12) != 0 {
+			return
+		}
+		i.op = opAtomic
+		i.size = bits(w, 31, 30)
+		i.rm = bits(w, 20, 16)
+		i.rn = bits(w, 9, 5)
+		i.rt = bits(w, 4, 0)
 	case w&0x3b000000 == 0x38000000: // load/store register (not the atomics' bit-24-set space)
 		decodeSingle(i)
 	case w&0x3b000000 == 0x39000000: // load/store register (unsigned immediate)
