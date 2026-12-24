@@ -67,20 +67,6 @@ func TestEncodings(t *testing.T) {
 	a.andImm(27, 27, ^uint64(0xfff)|0x807) // and x27, x27, #0xfffffffffffff807
 	a.orrImm(24, 16, 0xc00)                // orr x24, x16, #0xc00
 	a.andImm(27, 16, ^uint64(0xfff))       // and x27, x16, #0xfffffffffffff000
-	a.ldrVReg(true, 1, 17, 27)             // ldr q1, [x17, x27]
-	a.strVReg(true, 1, 17, 27)             // str q1, [x17, x27]
-	a.ldrVReg(false, 1, 17, 27)            // ldr d1, [x17, x27]
-	a.strVReg(false, 1, 17, 27)            // str d1, [x17, x27]
-	a.ldrReg(0, 16, 17, 27)                // ldrb w16, [x17, x27]
-	a.strReg(0, 16, 17, 27)                // strb w16, [x17, x27]
-	a.ldrReg(2, 16, 17, 27)                // ldr w16, [x17, x27]
-	a.strReg(2, 16, 17, 27)                // str w16, [x17, x27]
-	a.ldrReg(3, 16, 17, 27)                // ldr x16, [x17, x27]
-	a.strReg(3, 16, 17, 27)                // str x16, [x17, x27]
-	a.dupD(1)                              // dup d1, v1.d[0]
-	a.dupGeneral(true, 1, 0, 16)           // dup v1.16b, w16
-	a.insElem(1, 0, 16, 3)                 // mov v1.b[3], w16
-	a.umovElem(0, 16, 1, 3)                // umov w16, v1.b[3]
 	want := []uint32{
 		0x913ffc41, 0x914007f9, 0xd1080330, 0xd100207f, 0x8b111730, 0xca513318, 0xaa1e03e5,
 		0xd34c5611, 0x9340de3b, 0x8a1b0230, 0xd2a24691, 0xf2d7ddf1, 0x39401c83, 0x79401c83, 0xb9401c83, 0xf97ffc83,
@@ -89,101 +75,7 @@ func TestEncodings(t *testing.T) {
 		0x35fffff0, 0xb7f800ba, 0x362fffc3, 0xd61f0200, 0xd65f03c0, 0xd53b4210, 0xd51b4210,
 		0xd2770231, 0xd2400041, 0xad480600, 0xad177e1e, 0x91403330, 0xa9037e3f,
 		0x10000011, 0x100000fb, 0x10fffed1, 0x92504630, 0x92402e18, 0xb3402e11, 0x120a1078, 0xa1b0078, 0xb81ec238, 0xb85f0225, 0x92400218, 0x92400a18, 0x92400e18, 0x92800011, 0x92402e18, 0x9275df7b, 0xb2760618, 0x9274ce1b,
-		0x3cfb6a21, 0x3cbb6a21, 0xfc7b6a21, 0xfc3b6a21, 0x387b6a30, 0x383b6a30, 0xb87b6a30, 0xb83b6a30, 0xf87b6a30, 0xf83b6a30,
-		0x5e080421, 0x4e010e01, 0x4e071e01, 0x0e073c30,
 	}
-	if len(a.w) != len(want) {
-		t.Fatalf("%d words, want %d", len(a.w), len(want))
-	}
-	for i := range want {
-		if a.w[i] != want[i] {
-			t.Errorf("word %d: %#08x, want %#08x", i, a.w[i], want[i])
-		}
-	}
-}
-
-// TestAtomicEncodings compares the encoders of the LSE atomics with what
-// clang --target=aarch64-linux-gnu -march=armv8.1-a makes of them.
-func TestAtomicEncodings(t *testing.T) {
-	var a asm
-	a.ldadd(0, false, false, 1, 2, 3)  // ldaddb w1, w2, [x3]
-	a.ldadd(2, false, false, 1, 2, 3)  // ldadd w1, w2, [x3]
-	a.ldadd(3, false, false, 1, 2, 3)  // ldadd x1, x2, [x3]
-	a.ldadd(0, true, true, 1, 2, 3)    // ldaddalb w1, w2, [x3]
-	a.ldadd(3, true, true, 1, 2, 3)    // ldaddal x1, x2, [x3]
-	a.ldadd(1, false, true, 1, 2, 3)   // ldaddlh w1, w2, [x3]
-	a.lse(1, 3, false, false, 1, 2, 3) // ldclr x1, x2, [x3]
-	a.lse(2, 3, false, false, 1, 2, 3) // ldeor x1, x2, [x3]
-	a.lse(3, 3, false, false, 1, 2, 3) // ldset x1, x2, [x3]
-	a.lse(4, 3, false, false, 1, 2, 3) // ldsmax x1, x2, [x3]
-	a.lse(5, 3, false, false, 1, 2, 3) // ldsmin x1, x2, [x3]
-	a.lse(6, 3, false, false, 1, 2, 3) // ldumax x1, x2, [x3]
-	a.lse(7, 3, false, false, 1, 2, 3) // ldumin x1, x2, [x3]
-	a.lse(8, 3, false, false, 1, 2, 3) // swp x1, x2, [x3]
-	a.lse(1, 0, true, true, 1, 2, 3)   // ldclralb w1, w2, [x3]
-	a.lse(2, 2, false, true, 1, 2, 3)  // ldeorl w1, w2, [x3]
-	a.lse(3, 2, true, false, 1, 2, 3)  // ldseta w1, w2, [x3]
-	a.lse(8, 3, true, true, 1, 2, 3)   // swpal x1, x2, [x3]
-	a.lse(4, 2, true, true, 1, 2, 3)   // ldsmaxal w1, w2, [x3]
-	a.cas(2, false, false, 1, 2, 3)    // cas w1, w2, [x3]
-	a.cas(3, false, false, 1, 2, 3)    // cas x1, x2, [x3]
-	a.cas(3, true, false, 1, 2, 3)     // casa x1, x2, [x3]
-	a.cas(3, true, true, 1, 2, 3)      // casal x1, x2, [x3]
-	a.cas(2, false, true, 1, 2, 3)     // casl w1, w2, [x3]
-	want := []uint32{
-		0x38210062, 0xb8210062, 0xf8210062, 0x38e10062, 0xf8e10062, 0x78610062,
-		0xf8211062, 0xf8212062, 0xf8213062, 0xf8214062, 0xf8215062,
-		0xf8216062, 0xf8217062, 0xf8218062, 0x38e11062, 0xb8612062,
-		0xb8a13062, 0xf8e18062, 0xb8e14062,
-		0x88a17c62, 0xc8a17c62, 0xc8e17c62, 0xc8e1fc62, 0x88a1fc62,
-	}
-	if len(a.w) != len(want) {
-		t.Fatalf("%d words, want %d", len(a.w), len(want))
-	}
-	for i := range want {
-		if a.w[i] != want[i] {
-			t.Errorf("word %d: %#08x, want %#08x", i, a.w[i], want[i])
-		}
-	}
-}
-
-// TestOrderedEncodings compares LDAR/STLR with clang's encodings.
-func TestOrderedEncodings(t *testing.T) {
-	var a asm
-	a.ldar(0, 1, 3)  // ldarb w1, [x3]
-	a.ldar(1, 1, 3)  // ldarh w1, [x3]
-	a.ldar(2, 1, 3)  // ldar w1, [x3]
-	a.ldar(3, 1, 3)  // ldar x1, [x3]
-	a.stlr(0, 1, 3)  // stlrb w1, [x3]
-	a.stlr(1, 1, 3)  // stlrh w1, [x3]
-	a.stlr(2, 1, 3)  // stlr w1, [x3]
-	a.stlr(3, 1, 3)  // stlr x1, [x3]
-	a.ldar(3, 1, sp) // ldar x1, [sp]
-	a.stlr(3, 1, sp) // stlr x1, [sp]
-	want := []uint32{
-		0x08dffc61, 0x48dffc61, 0x88dffc61, 0xc8dffc61,
-		0x089ffc61, 0x489ffc61, 0x889ffc61, 0xc89ffc61,
-		0xc8dfffe1, 0xc89fffe1,
-	}
-	if len(a.w) != len(want) {
-		t.Fatalf("%d words, want %d", len(a.w), len(want))
-	}
-	for i := range want {
-		if a.w[i] != want[i] {
-			t.Errorf("word %d: %#08x, want %#08x", i, a.w[i], want[i])
-		}
-	}
-}
-
-// TestCounterEncodings compares the MRS counter encodings with what
-// clang makes of them.
-func TestCounterEncodings(t *testing.T) {
-	var a asm
-	a.mrsCounter(1, true)  // mrs x1, CNTVCT_EL0
-	a.mrsCounter(1, false) // mrs x1, CNTFRQ_EL0
-	a.mrsCounter(17, true) // mrs x17, CNTVCT_EL0
-	a.mrsCounter(0, false) // mrs x0, CNTFRQ_EL0
-	want := []uint32{0xd53be041, 0xd53be001, 0xd53be051, 0xd53be000}
 	if len(a.w) != len(want) {
 		t.Fatalf("%d words, want %d", len(a.w), len(want))
 	}
@@ -238,20 +130,6 @@ func TestMovConst(t *testing.T) {
 		}
 		if x != c.v {
 			t.Errorf("%#x: sequence makes %#x", c.v, x)
-		}
-	}
-}
-
-func TestOrrRegEncoding(t *testing.T) {
-	var a asm
-	a.orrReg(t0, t0, t3) // orr x16, x16, x27
-	want := []uint32{0xaa1b0210}
-	if len(a.w) != len(want) {
-		t.Fatalf("got %d words, want %d", len(a.w), len(want))
-	}
-	for i := range want {
-		if a.w[i] != want[i] {
-			t.Errorf("word %d = %#08x, want %#08x", i, a.w[i], want[i])
 		}
 	}
 }

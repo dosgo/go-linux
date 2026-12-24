@@ -85,54 +85,6 @@ func (a *asm) andW(d, n reg, imm uint32) {
 // andRegW emits AND Wd, Wn, Wm.
 func (a *asm) andRegW(d, n, m reg) { a.emit(0x0a000000 | uint32(m)<<16 | uint32(n)<<5 | uint32(d)) }
 
-// lse emits an LSE read-modify-write atomic (opc: 0 LDADD, 1 LDCLR,
-// 2 LDEOR, 3 LDSET, 4 LDSMAX, 5 LDSMIN, 6 LDUMAX, 7 LDUMIN, 8 SWP):
-// the old value at [rn] to rt, rs the operand applied to it; size is
-// log2 of the bytes. acquire and release are the instruction's A and R
-// bits (LDADD, LDCLRA, LDSETL, SWPAL, ...).
-func (a *asm) lse(opc, size uint32, acquire, release bool, rs, rt, rn reg) {
-	w := uint32(0x38200000) | opc<<12 | size<<30 | uint32(rs)<<16 | uint32(rn)<<5 | uint32(rt)
-	if acquire {
-		w |= 1 << 23
-	}
-	if release {
-		w |= 1 << 22
-	}
-	a.emit(w)
-}
-
-// ldadd emits the LSE atomic LDADD (size log2 of the bytes): the old
-// value at [rn] to rt, rs added to it. acquire and release are the
-// instruction's A and R bits (LDADD, LDADDA, LDADDL, LDADDAL).
-func (a *asm) ldadd(size uint32, acquire, release bool, rs, rt, rn reg) {
-	a.lse(0, size, acquire, release, rs, rt, rn)
-}
-
-// cas emits the LSE atomic CAS (size log2 of the bytes, 2 or 3): the
-// old value at [rn] to rs, rt stored there if it compared equal with
-// rs. acquire and release are the instruction's A and R bits (CAS,
-// CASA, CASL, CASAL).
-func (a *asm) cas(size uint32, acquire, release bool, rs, rt, rn reg) {
-	w := uint32(0x08a07c00) | size<<30 | uint32(rs)<<16 | uint32(rn)<<5 | uint32(rt)
-	if acquire {
-		w |= 1 << 22
-	}
-	if release {
-		w |= 1 << 15
-	}
-	a.emit(w)
-}
-
-// ldar emits LDAR (load-acquire) of 1<<size bytes: from [rn] into rt.
-func (a *asm) ldar(size uint32, t, n reg) {
-	a.emit(0x08dffc00 | size<<30 | uint32(n)<<5 | uint32(t))
-}
-
-// stlr emits STLR (store-release) of 1<<size bytes: from t to [rn].
-func (a *asm) stlr(size uint32, t, n reg) {
-	a.emit(0x089ffc00 | size<<30 | uint32(n)<<5 | uint32(t))
-}
-
 // sturW emits STUR Wt, [Xn, #off].
 func (a *asm) sturW(t, n reg, off int64) { a.emit(ldstUnscaled(2, 0, t, n, off)) }
 
@@ -168,9 +120,6 @@ func (a *asm) adr(d reg, off int) {
 
 // movReg emits MOV Xd, Xm (ORR Xd, XZR, Xm).
 func (a *asm) movReg(d, m reg) { a.emit(0xaa0003e0 | uint32(m)<<16 | uint32(d)) }
-
-// orrReg emits ORR Xd, Xn, Xm.
-func (a *asm) orrReg(d, n, m reg) { a.emit(0xaa000000 | uint32(m)<<16 | uint32(n)<<5 | uint32(d)) }
 
 // ubfx emits UBFX Xd, Xn, #lsb, #width.
 func (a *asm) ubfx(d, n reg, lsb, width uint32) {
@@ -279,85 +228,6 @@ func ldstPairQ(l, t1, t2 uint32, n reg, off int64) uint32 {
 	return 0xad000000 | l<<22 | (uint32(off/16)&0x7f)<<15 | t2<<10 | uint32(n)<<5 | t1
 }
 
-// dupD emits DUP Dd, Vn.D[0] (0 Q=1 01110000 0 01 00000 000011 Rn Rd): the
-// low 64 bits of Vd, the upper 64 zero, as kwemu's scalar results have.
-func (a *asm) dupD(d uint32) { a.emit(0x5e080400 | (d&31)<<5 | (d & 31)) }
-
-// moviZero emits MOVI Vd.4S, #0: all 128 bits of Vd zero.
-func (a *asm) moviZero(d uint32) { a.emit(0x4f000400 | d&31) }
-
-// ldrReg emits LDR (register offset, no extend, scale 0) of 1<<size bytes
-// zero-extended into Xt: LDRB/H/W/X Xt, [Xn, Xm] (size 0..3).
-func (a *asm) ldrReg(size uint32, t, n, m reg) {
-	if size > 3 {
-		panic("translate: ldrReg size")
-	}
-	// size 111 0 00 001 Rm option=011 S=0 10 Rn Rt
-	a.emit(0x38606800 | size<<30 | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
-}
-
-// strReg emits STR (register offset, no extend) of 1<<size bytes: STRB/H/W/X
-// Xt, [Xn, Xm].
-func (a *asm) strReg(size uint32, t, n, m reg) {
-	if size > 3 {
-		panic("translate: strReg size")
-	}
-	a.emit(0x38206800 | size<<30 | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
-}
-
-// ldrVReg emits LDR Dt (q false) or Qt (q true), [Xn, Xm] (register
-// offset, no extend, scale 0): Qt is size 00 opc 11, Dt size 11 opc 01.
-func (a *asm) ldrVReg(q bool, t, n, m reg) {
-	w := uint32(0x3ce06800) // Qt
-	if !q {
-		w = 0xfc606800 // Dt
-	}
-	a.emit(w | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
-}
-
-// strVReg emits STR Dt (q false) or Qt (q true), [Xn, Xm].
-func (a *asm) strVReg(q bool, t, n, m reg) {
-	w := uint32(0x3ca06800) // Qt
-	if !q {
-		w = 0xfc206800 // Dt
-	}
-	a.emit(w | uint32(m)<<16 | uint32(n)<<5 | uint32(t))
-}
-
-// imm5Of is the imm5 field of the SIMD copy instructions for a lane index
-// of an element of size (log2 bytes): imm5 = lane << (size+1) | 1 << size.
-func imm5Of(size uint32, lane int64) uint32 {
-	return uint32(lane)<<(size+1) | 1<<size
-}
-
-// insElem emits INS Vd.T[lane], Xn (general): 0 Q=1 01110000 imm5 0000
-// 0 111 Rn Rd: imm5 is the destination element (the lane), imm4 = 0.
-func (a *asm) insElem(d uint32, size uint32, x reg, lane int64) {
-	// imm4 = 0 (the general register form); x is the host register
-	// holding the value (t0).
-	a.emit(0x4e001c00 | imm5Of(size, lane)<<16 | uint32(x)<<5 | d&31)
-}
-
-// umovElem emits UMOV Wt/Xt, Vn.T[lane]: 0 Q size 01110000 imm5 001111
-// Rn Rd (Q=1 for 64-bit elements: Xt; 0 for 8..32-bit: Wt).
-func (a *asm) umovElem(size uint32, xt reg, vn uint32, lane int64) {
-	w := uint32(0x0e003c00) | imm5Of(size, lane)<<16 | (vn&31)<<5 | uint32(xt)
-	if size == 3 {
-		w |= 1 << 30
-	}
-	a.emit(w)
-}
-
-// dupGeneral emits DUP Vd.T, Xn: 0 Q 001110000 imm5 000011 Rn Rd (q: the
-// 16-byte form, else 8-byte; Xn is the general register).
-func (a *asm) dupGeneral(q bool, d uint32, size uint32, xn reg) {
-	w := uint32(0x0e000c00) | imm5Of(size, 0)<<16 | uint32(xn)<<5 | d&31
-	if q {
-		w |= 1 << 30
-	}
-	a.emit(w)
-}
-
 // Branches. Offsets are in words, relative to the branch.
 
 // b emits B to the word at off.
@@ -408,17 +278,6 @@ func (a *asm) mrsNZCV(t reg) { a.emit(0xd53b4200 | uint32(t)) }
 
 // msrNZCV emits MSR NZCV, Xt.
 func (a *asm) msrNZCV(t reg) { a.emit(0xd51b4200 | uint32(t)) }
-
-// mrsCounter emits MRS Xt, CNTFRQ_EL0 (virt false) or CNTVCT_EL0 (true):
-// the host's counter frequency or virtual counter, which user space may
-// read at EL0 on both the guest and the host.
-func (a *asm) mrsCounter(t reg, virt bool) {
-	w := uint32(0xd53be000)
-	if virt {
-		w |= 0x40
-	}
-	a.emit(w | uint32(t))
-}
 
 // patch sets the offset of the branch at word i to the word at target.
 func (a *asm) patch(i, target int) {

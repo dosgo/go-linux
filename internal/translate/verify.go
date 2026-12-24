@@ -1,7 +1,9 @@
 package translate
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sync"
 )
 
@@ -65,22 +67,20 @@ func verify(pc uint64, t translation, links int) error {
 // Run's accounting of its exits follows the CPU's record, so the
 // translation must be what the record says.
 func verifyAs(pc uint64, t translation, links int, metered bool) error {
-	return verifyMode(pc, t, links, metered)
+	return verifyIn(pc, t, 0, links, metered)
 }
 
-func verifyMode(pc uint64, t translation, links int, metered bool) error {
-	v := verifierPool.Get().(*verifier)
-	v.links, v.pc, v.t, v.words = links, pc, t, t.words
-	v.edges = v.edges[:0]
-	var err error
+// verifyIn is verifyAs of a translation whose links may take the slots
+// from lo to hi (those of its chunk the CPU gave out).
+func verifyIn(pc uint64, t translation, lo, hi int, metered bool) error {
+	sc := verifyScratches.Get().(*verifyScratch)
+	defer verifyScratches.Put(sc)
+	v := &verifier{pc: pc, t: t, words: t.words, linksLo: lo, links: hi, s: sc, edges: sc.edges[:0]}
 	if t.metered != metered {
-		err = v.fail(-1, "a translation that is not as metered as it runs")
-	} else {
-		err = v.run()
+		return v.fail(-1, "a translation that is not as metered as it runs")
 	}
-	v.t = translation{}
-	v.words = nil
-	verifierPool.Put(v)
+	err := v.run()
+	sc.edges = v.edges[:0]
 	return err
 }
 
@@ -109,6 +109,7 @@ const (
 	kPCCompare              // kPCTag ^ (t0 | flags) (ver, cval, woff: flags)
 	kPCMasked               // kPCCompare masked to the page, flags and alignment (ver, cval, woff, last): 0 on a match
 	kFPState                // miscFPState: whether the guest's FPCR and FPSR are the host's
+	kAlignBits              // t0's low last bits (ver): 0 when t0 is aligned to 1 << last bytes
 )
 
 type value struct {
@@ -121,6 +122,9 @@ type value struct {
 	cval  uint64
 	// fpcr: a guest value ANDed with fpcrBits, which MSR FPCR may write.
 	fpcr bool
+	// aligned: kGuest of t0: t0 is a multiple of 1 << aligned (an
+	// alignment test, kAlignBits, fell through).
+	aligned uint8
 }
 
 var (
@@ -143,7 +147,22 @@ var (
 	wSlotBranch = word(func(a *asm) { a.br(t0) })
 	wFPCRMask   = word(func(a *asm) { a.andW(t2, 0, fpcrBits) })
 	wIRQ        = word(func(a *asm) { a.ldrImm(2, t0, t0, 0) })
+	// wAlign[k]: the alignment test's AND of t0's low k bits into t2.
+	wAlign = [5]uint32{
+		1: word(func(a *asm) { a.andLowBits(t2, t0, 1) }), 2: word(func(a *asm) { a.andLowBits(t2, t0, 2) }),
+		3: word(func(a *asm) { a.andLowBits(t2, t0, 3) }), 4: word(func(a *asm) { a.andLowBits(t2, t0, 4) }), // 4: CASP of X registers
+	}
 )
+
+// alignOf is k if w is wAlign[k], else 0.
+func alignOf(w uint32) int {
+	for k := 1; k < len(wAlign); k++ {
+		if w == wAlign[k] {
+			return k
+		}
+	}
+	return 0
+}
 
 func word(f func(*asm)) uint32 {
 	var a asm
@@ -239,43 +258,53 @@ func (r *regs) join(o *regs) bool {
 }
 
 type verifier struct {
-	links int // link slots there are (CPU.nlinks)
-	pc    uint64
-	t     translation
-	words []uint32
-	stub  []int8  // per word: the stub a branch to a stub goes to, or -1
-	in    []regs  // the registers at each word, joined over its paths
-	has   []bool  // in holds some path's registers
-	succ  [][]int // where control goes after each word
-	edges []edge  // step's result, reused
-	// scratch, kept across verifications (verifierPool):
-	queued []bool
-	work   []int
-	flat   []int
-	color  []uint8
-	stack  []frame
-	// per word: the instruction of its access site (-1 none), how many
-	// words branch to it (distinct), and that word when there is one.
-	siteOf  []int8
-	predCnt []int16
-	predOne []int16
+	// linksLo, links: the link slots the block may take, from linksLo
+	// to links.
+	linksLo, links int
+	pc             uint64
+	t              translation
+	words          []uint32
+	stub           []int8  // per word: the stub a branch to a stub goes to, or -1
+	in             []regs  // the registers at each word, joined over its paths
+	has            []bool  // in holds some path's registers
+	succ           [][]int // where control goes after each word
+	edges          []edge  // step's result, reused
+	s              *verifyScratch
 }
 
-// frame is the depth-first search's frame in cycles.
-type frame struct{ i, next int }
+// verifyScratch is a verifier's working memory, which nothing keeps past
+// its verify: the next verify reuses it (verifyScratches), so that the
+// many translations of a large program do not each allocate it.
+type verifyScratch struct {
+	stub   []int8
+	in     []regs
+	has    []bool
+	succ   [][]int
+	acyc   [][]int // succ without the edges into word 0 (cycles)
+	flat   []int
+	color  []uint8
+	stack  []cycleFrame
+	queued []bool
+	work   []int
+	edges  []edge
+}
 
-// grow returns s with length n, allocating only when its capacity is short.
-func grow[T any](s []T, n int) []T {
+// cycleFrame is a frame of cycles' depth-first search: a word and its
+// next successor.
+type cycleFrame struct{ i, next int }
+
+var verifyScratches = sync.Pool{New: func() any { return new(verifyScratch) }}
+
+// sized returns s with n elements, all zero, reusing its array if it is
+// large enough.
+func sized[T any](s []T, n int) []T {
 	if cap(s) < n {
 		return make([]T, n)
 	}
-	return s[:n]
+	s = s[:n]
+	clear(s)
+	return s
 }
-
-// verifierPool keeps the verifiers' scratch slices from one verification
-// to the next: a translation happens many times a second from each CPU,
-// and the slices are large (a regs per word).
-var verifierPool = sync.Pool{New: func() any { return new(verifier) }}
 
 func (v *verifier) fail(i int, format string, args ...any) error {
 	w := uint32(0)
@@ -285,18 +314,7 @@ func (v *verifier) fail(i int, format string, args ...any) error {
 	return fmt.Errorf("translate: block at %#x refused at word %d (%#08x): %s", v.pc, i, w, fmt.Sprintf(format, args...))
 }
 
-// homeHost marks the host registers that hold a guest register: home's
-// values (which are not the guest register's own number).
-var homeHost = func() (h [32]bool) {
-	for g := range home {
-		if r := home[g]; r != noHome {
-			h[r] = true
-		}
-	}
-	return h
-}()
-
-func isHome(r uint32) bool { return r < 32 && homeHost[r] }
+func isHome(r uint32) bool { return r < 32 && home[r] == reg(r) }
 func isScratch(r uint32) bool {
 	return r == uint32(t0) || r == uint32(t1) || r == uint32(t2) || r == uint32(t3)
 }
@@ -309,7 +327,8 @@ func (v *verifier) run() error {
 	if n < 3 {
 		return v.fail(-1, "no prologue")
 	}
-	v.stub = grow(v.stub, n)
+	v.s.stub = sized(v.s.stub, n)
+	v.stub = v.s.stub
 	for i := range v.stub {
 		v.stub[i] = -1
 	}
@@ -329,22 +348,21 @@ func (v *verifier) run() error {
 		return err
 	}
 	// Forward data flow from word 0.
-	v.in = grow(v.in, n)
-	v.has = grow(v.has, n)
-	v.queued = grow(v.queued, n)
-	clear(v.has)
-	clear(v.queued)
+	v.s.in = sized(v.s.in, n)
+	v.s.has = sized(v.s.has, n)
+	v.in, v.has = v.s.in, v.s.has
 	for k := range v.in[0].s {
 		v.in[0].s[k] = unknown
 	}
 	v.has[0] = true
-	work := append(v.work[:0], 0)
-	queued := v.queued
+	work := append(v.s.work[:0], 0)
+	defer func() { v.s.work = work[:0] }()
+	v.s.queued = sized(v.s.queued, n)
+	queued := v.s.queued
 	queued[0] = true
 	for len(work) > 0 {
 		i := work[len(work)-1]
 		work = work[:len(work)-1]
-		v.work = work
 		queued[i] = false
 		outs, err := v.step(i, v.in[i])
 		if err != nil {
@@ -398,10 +416,11 @@ func (v *verifier) prologue() error {
 func (v *verifier) cycles() error {
 	n := len(v.words)
 	// A word has at most two successors: two words of flat each.
-	v.succ = grow(v.succ, n)
-	succ := v.succ
-	flat := grow(v.flat, 4*n)
-	v.flat = flat
+	v.s.succ = sized(v.s.succ, n)
+	v.s.acyc = sized(v.s.acyc, n)
+	v.s.flat = sized(v.s.flat, 4*n)
+	v.succ = v.s.succ
+	succ, flat := v.s.acyc, v.s.flat
 	for i := range v.words {
 		ts, err := v.targets(i, flat[2*i:2*i:2*i+2])
 		if err != nil {
@@ -415,53 +434,22 @@ func (v *verifier) cycles() error {
 			}
 		}
 	}
-	// Predecessors: for each word, how many distinct words branch to it
-	// and which when one, for onlyFrom and exitFrom.
-	v.predCnt = grow(v.predCnt, n)
-	v.predOne = grow(v.predOne, n)
-	for k := range v.predCnt {
-		v.predCnt[k] = 0
-		v.predOne[k] = -1
-	}
-	for j, ts := range v.succ {
-		for k, t := range ts {
-			if t < 0 || t >= n {
-				continue
-			}
-			dup := false
-			for _, u := range ts[:k] {
-				if u == t {
-					dup = true
-					break
-				}
-			}
-			if dup {
-				continue
-			}
-			if v.predCnt[t] == 0 {
-				v.predOne[t] = int16(j)
-			} else {
-				v.predOne[t] = -1
-			}
-			v.predCnt[t]++
-		}
-	}
 	const (
 		white = iota
 		grey
 		black
 	)
-	color := grow(v.color, n)
-	clear(color)
-	v.color = color
+	v.s.color = sized(v.s.color, n)
+	color := v.s.color
 	// An iterative depth-first search: a stack of (word, next successor).
-	stack := v.stack[:0]
+	stack := v.s.stack[:0]
+	defer func() { v.s.stack = stack[:0] }()
 	for root := range n {
 		if color[root] != white {
 			continue
 		}
 		color[root] = grey
-		stack = append(stack[:0], frame{root, 0})
+		stack = append(stack[:0], cycleFrame{root, 0})
 		for len(stack) > 0 {
 			f := &stack[len(stack)-1]
 			if f.next == len(succ[f.i]) {
@@ -473,15 +461,13 @@ func (v *verifier) cycles() error {
 			f.next++
 			switch color[s] {
 			case grey:
-				v.stack = stack
 				return v.fail(f.i, "a cycle that does not pass the charge of the budget")
 			case white:
 				color[s] = grey
-				stack = append(stack, frame{s, 0})
+				stack = append(stack, cycleFrame{s, 0})
 			}
 		}
 	}
-	v.stack = stack
 	return nil
 }
 
@@ -520,24 +506,13 @@ func (v *verifier) sites() error {
 	if v.t.metered && meters != v.t.n {
 		return v.fail(-1, "%d meters for %d instructions", meters, v.t.n)
 	}
-	v.siteOf = grow(v.siteOf, len(v.words))
-	for i := range v.siteOf {
-		v.siteOf[i] = -1
-	}
-	for _, x := range s {
-		if w := int(x >> 8); w < len(v.words) {
-			v.siteOf[w] = int8(x & 0xff)
-		}
-	}
 	return nil
 }
 
-// siteInstr is the instruction of site w (isSite), or -1.
+// siteInstr is the instruction of site w (isSite).
 func (v *verifier) siteInstr(w int) int {
-	if w < 0 || w >= len(v.siteOf) {
-		return -1
-	}
-	return int(v.siteOf[w])
+	k, _ := slices.BinarySearchFunc(v.t.sites, w, func(s uint32, w int) int { return cmp.Compare(int(s>>8), w) })
+	return int(v.t.sites[k] & 0xff)
 }
 
 // wMeter is a metered block's charge of an instruction (translate.go,
@@ -561,29 +536,33 @@ func (v *verifier) exitFrom(i, target int) (int, bool) {
 	if t, ok := v.adrTarget(i-1, t1); !ok || t != target {
 		return -1, false
 	}
-	if v.predCnt[i-1] != 1 {
-		return -1, false
+	from := -1
+	for j, ts := range v.succ {
+		if slices.Contains(ts, i-1) {
+			if from >= 0 {
+				return -1, false
+			}
+			from = j
+		}
 	}
-	from := int(v.predOne[i-1])
 	return from, from >= 0 && from+1 != i-1
 }
 
 // onlyFrom reports whether word w is reached from word from only.
 func (v *verifier) onlyFrom(w, from int) bool {
-	if w < 0 || w >= len(v.predCnt) {
-		return true
+	for j, ts := range v.succ {
+		if j != from && slices.Contains(ts, w) {
+			return false
+		}
 	}
-	c := v.predCnt[w]
-	if c == 0 {
-		return true
-	}
-	return c == 1 && int(v.predOne[w]) == from
+	return true
 }
 
 // isSite reports whether word w is an access sites lists (in the
 // order of their words).
 func (v *verifier) isSite(w int) bool {
-	return w >= 0 && w < len(v.siteOf) && v.siteOf[w] >= 0
+	_, ok := slices.BinarySearchFunc(v.t.sites, w, func(s uint32, w int) int { return cmp.Compare(int(s>>8), w) })
+	return ok
 }
 
 // adrTarget is the word an ADR of register d at word i points to.
@@ -822,6 +801,15 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 			loaded.fp, own.fp = fpGuests, fpHostsOwn
 			v.edges = append(v.edges[:0], edge{ts[0], loaded}, edge{ts[1], own})
 			return v.edges, nil
+		case g == uint32(t2) && w>>31 == 1 && x.k == kAlignBits && w&0x01000000 != 0: // an alignment test: CBNZ
+			// Falling through, t0 is aligned to 1 << last bytes.
+			aligned := r
+			if a := r.get(uint32(t0)); a.k == kGuest && a.ver == x.ver {
+				a.aligned = uint8(x.last)
+				aligned.set(uint32(t0), a)
+			}
+			v.edges = append(v.edges[:0], edge{ts[0], aligned}, edge{ts[1], r})
+			return v.edges, nil
 		case g == uint32(t3) && w>>31 == 1 && x.k == kPCMasked && w&0x01000000 != 0: // a page cache's check: CBNZ
 			// Falling through, t0's page is the cache's: t1, its host
 			// page, is checked as a TLB entry's would be.
@@ -895,27 +883,9 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 		return all(r), nil
 	}
 
-	// Logical immediate (ORR, AND Xd, Xn, #v): the translator's moves of
-	// constants (ORR Xd, XZR, #v), the page cache's key (t0 | flags) and
-	// its mask (already handled by pageCacheStep: excluded here), and the
-	// zeroing store's AND Xt, #~63. The result is a guest value.
-	if (w&0xff800000 == 0xb2000000 || w&0xff800000 == 0x92000000) && wPCKey[w] == 0 && wPCMask[w] == [2]uint64{} && w != wOffset {
-		d := w & 31
-		rn := w >> 5 & 31
-		if d == 31 {
-			return all(r), nil
-		}
-		if !writable(d) {
-			return nil, v.fail(i, "a logical immediate into a register blocks may not write")
-		}
-		if rn != 31 && r.get(rn).k != kGuest {
-			return nil, v.fail(i, "a logical immediate of a register that holds no guest value")
-		}
-		x := guest
-		if d == uint32(t0) {
-			x.ver = int32(i)
-		}
-		r.set(d, x)
+	// DMB ISH, a guest's DMB or DSB on several CPUs (forCPUs): it reads
+	// and writes no register and no memory, and goes on.
+	if w == wDMBISH {
 		return all(r), nil
 	}
 
@@ -930,23 +900,8 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 		return all(r), nil
 	}
 
-	// MOVZ / MOVK / MOVN (the translator emits MOVZ/MOVK for constants
-	// and MOVN for -1: ^0).
-	if w&0xff800000 == 0xd2800000 || w&0xff800000 == 0xf2800000 || w&0xff800000 == 0x92800000 {
-		if w&0xff800000 == 0x92800000 {
-			d := w & 31
-			if d != 31 && !writable(d) {
-				return nil, v.fail(i, "a move into a register blocks may not write")
-			}
-			x := guest
-			if d == uint32(t0) {
-				x.ver = int32(i)
-			}
-			shift := 16 * bits(w, 22, 21)
-			x.known, x.cval = true, ^(uint64(bits(w, 20, 5)) << shift)
-			r.set(d, x)
-			return all(r), nil
-		}
+	// MOVZ / MOVK.
+	if w&0xff800000 == 0xd2800000 || w&0xff800000 == 0xf2800000 {
 		d := w & 31
 		if d == 31 { // into XZR: nothing
 			return all(r), nil
@@ -980,28 +935,6 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 		return all(r), nil
 	}
 
-	// A structure instruction's element offsets (translate.go
-	// simdStructAccess): t3 = t2 + off (the offset in the page plus the
-	// element's offset for the access's base), and t3 = t3 + off for the
-	// next element. The offset's ver is the page offset's: the TLB
-	// check's kChecked and the access's kOffset must agree.
-	if w&0xffc003ff == 0x91000000|uint32(t2)<<5|uint32(t3) && r.get(uint32(t2)).k == kOffset {
-		imm := bits(w, 21, 10)
-		if imm > 64 {
-			return nil, v.fail(i, "an element offset past the structure")
-		}
-		r.set(uint32(t3), value{k: kOffset, ver: r.get(uint32(t2)).ver, last: -1, known: true, cval: uint64(imm)})
-		return all(r), nil
-	}
-	if w&0xffc003ff == 0x91000000|uint32(t3)<<5|uint32(t3) && r.get(uint32(t3)).k == kOffset {
-		imm := bits(w, 21, 10)
-		if imm > 64 {
-			return nil, v.fail(i, "an element offset past the structure")
-		}
-		r.set(uint32(t3), value{k: kOffset, ver: r.get(uint32(t3)).ver, last: -1, known: true, cval: uint64(imm)})
-		return all(r), nil
-	}
-
 	// The steps of a TLB check.
 	if e, ok, err := v.tlbStep(i, r, all); ok || err != nil {
 		return e, err
@@ -1012,22 +945,12 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 		return e, err
 	}
 
-	// A structure's first element offset: MOV x27, x24 (ORR X27, XZR, X24):
-	// the offset in the page copied to t3.
-	if w == 0xaa0003e0|uint32(t2)<<16|uint32(t3) {
-		if r.get(uint32(t2)).k == kOffset {
-			r.set(uint32(t3), r.get(uint32(t2)))
-			return all(r), nil
-		}
-		return nil, v.fail(i, "a move of no page offset")
-	}
-
 	// A link's load of its slot (translate.go, linkRef): a slot of a
 	// number below the CPU's count of slots, whose content the CPU and
 	// the unlinked stub keep.
 	if w == wLinkLoad {
 		n := r.get(uint32(t1))
-		if !n.known || n.cval%2 != 0 || n.cval < uint64(linkIndex(0)) || n.cval >= uint64(linkIndex(uint32(min(v.links, maxLinks)))) {
+		if !n.known || n.cval%2 != 0 || n.cval < uint64(linkIndex(uint32(v.linksLo))) || n.cval >= uint64(linkIndex(uint32(min(v.links, maxLinks)))) {
 			return nil, v.fail(i, "a link slot of no number the CPU has")
 		}
 		r.set(uint32(t0), value{k: kLinkTarget, ver: -1, last: -1, known: true, cval: n.cval})
@@ -1037,27 +960,6 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 	// Accesses of the state: a load or store with x25 as its base.
 	if w&0x0a000000 == 0x08000000 && bits(w, 9, 5) == uint32(regS) {
 		return v.stateAccess(i, r, all)
-	}
-
-	// DSB, DMB, ISB (translate.go, opBarrier): the host's own barrier,
-	// which names no register and touches no state.
-	if w&0xfffff09f == 0xd503309f {
-		return all(r), nil
-	}
-
-	// The counter registers: MRS Xt, CNTFRQ_EL0 or CNTVCT_EL0, the
-	// host's (translate.go, opMRS).
-	if w&0xffffffa0 == 0xd53be000 {
-		d := w & 31
-		if !writable(d) {
-			return nil, v.fail(i, "MRS into a register blocks may not write")
-		}
-		x := guest
-		if d == uint32(t0) {
-			x.ver = int32(i)
-		}
-		r.set(d, x)
-		return all(r), nil
 	}
 
 	// NZCV.
@@ -1136,14 +1038,6 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 	if d.op != opCopy {
 		return nil, v.fail(i, "not a form of the translator")
 	}
-	// The translator's own instructions: the encodings decode accepts and
-	// copyInsn builds (the zero-upper form only for the scalar DUP and
-	// ADDP that need it), any register fields inside the copied
-	// instruction (SIMD registers are the host's), and the scalar FP,
-	// SIMD and decAllowed ones the translator copies.
-	if !copyAllowed(w, d) {
-		return nil, v.fail(i, "not a form of the translator")
-	}
 	var writes []uint32
 	for _, f := range d.fields {
 		g := w >> f.shift & 31
@@ -1171,46 +1065,6 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 		r.set(g, x)
 	}
 	return all(r), nil
-}
-
-// zeroUpperWord says whether w is one of the scalar instructions the
-// translator's zero-upper form applies to: scalar DUP (element) and scalar
-// ADDP (the ones kwemu writes with setVd).
-func zeroUpperWord(w uint32) bool {
-	switch {
-	case w&0xdfe08400 == 0x5e000400: // DUP (element), scalar
-		return bits(w, 20, 16)&15 != 0 && bits(w, 20, 16) != 0 && bits(w, 20, 19) < 8
-	case w&0xdf3e0c00 == 0x5e300800: // scalar pairwise: ADDP
-		return bits(w, 16, 12) == 0b11011 && bits(w, 29, 29) == 0 && bits(w, 23, 22) == 3
-	}
-	return false
-}
-
-// copyAllowed says whether w is a copied instruction the translator really
-// copies: a data-processing one (not a load or store, whose decode the
-// architecture routes differently) that decode accepts, with the
-// zero-upper form only where kwemu writes a scalar result with setVd.
-func copyAllowed(w uint32, d insn) bool {
-	op0 := bits(w, 28, 25)
-	switch op0 {
-	case 0b1000, 0b1001: // data processing, immediate: ADD/SUB, logical, moves, bitfields, extract
-		return d.op == opCopy
-	case 0b1010, 0b1011: // branches, exception, system: not copies
-		return false
-	case 0b0100, 0b0110, 0b1100, 0b1110: // loads and stores: the AdvSIMD structure space is not a copy
-		if w&0xbe000000 == 0x0c000000 {
-			return false
-		}
-		return d.op == opCopy
-	case 0b0101, 0b1101: // data processing, register
-		return d.op == opCopy
-	case 0b0111, 0b1111: // SIMD&FP data processing
-		if d.op != opCopy {
-			return false
-		}
-		return d.zeroUpper == zeroUpperWord(w)
-	}
-	return false
 }
 
 // stateAccess checks a load or store with x25 as its base.
@@ -1313,6 +1167,12 @@ func (v *verifier) tlbStep(i int, r regs, all func(regs) []edge) ([]edge, bool, 
 			return nil, true, v.fail(i, "a TLB tag compared with no access's last byte")
 		}
 		r.set(uint32(t3), value{k: kCompare, ver: tag.ver, last: last.last, woff: tag.woff})
+		return all(r), true, nil
+	case alignOf(w) > 0:
+		if r.get(uint32(t0)).k != kGuest || r.get(uint32(t0)).ver < 0 {
+			return nil, true, v.fail(i, "an alignment test of no access's address")
+		}
+		r.set(uint32(t2), value{k: kAlignBits, ver: r.get(uint32(t0)).ver, last: int32(alignOf(w))})
 		return all(r), true, nil
 	case w == wOffset:
 		if r.get(uint32(t0)).k != kGuest || r.get(uint32(t0)).ver < 0 {
@@ -1441,118 +1301,14 @@ func (v *verifier) guestAccess(i int, r regs, all func(regs) []edge) ([]edge, bo
 		return nil
 	}
 	switch {
-	case w&0x3ffffc00 == 0x08dffc00: // LDAR (load-acquire) through x17
-		// LDAR Wt, [Xn] (translate.go, ordered): a read along the checked
-		// read TLB entry through x17 (the host address of the page with
-		// the address's offset in it), for 1<<size bytes, into Wt (a home
-		// or a scratch, whose value is then stored).
-		if bits(w, 9, 5) != uint32(t1) {
-			return nil, true, v.fail(i, "an ordered load not through x17")
-		}
-		c := r.get(uint32(t1))
-		if c.k != kHostAddr {
-			return nil, true, v.fail(i, "an ordered load without a TLB check of its address")
-		}
-		bytes := int64(1) << bits(w, 31, 30)
-		if err := checked(c, false, bytes); err != nil {
-			return nil, true, err
-		}
-		if err := write(bits(w, 4, 0), false); err != nil {
-			return nil, true, err
-		}
-		return all(r), true, nil
-	case w&0x3ffffc00 == 0x089ffc00: // STLR (store-release) through x17
-		// STLR Wt, [Xn] (translate.go, ordered): a write along the checked
-		// write TLB entry through x17, of 1<<size bytes from Wt (a guest
-		// value).
-		if bits(w, 9, 5) != uint32(t1) {
-			return nil, true, v.fail(i, "an ordered store not through x17")
-		}
-		c := r.get(uint32(t1))
-		if c.k != kHostAddr {
-			return nil, true, v.fail(i, "an ordered store without a TLB check of its address")
-		}
-		bytes := int64(1) << bits(w, 31, 30)
-		if err := checked(c, true, bytes); err != nil {
-			return nil, true, err
-		}
-		if err := read(bits(w, 4, 0), false); err != nil {
-			return nil, true, err
-		}
-		return all(r), true, nil
-	case w&0x3f200c00 == 0x38200000 && bits(w, 15, 12) <= 8: // LSE read-modify-write (LDADD..SWP)
-		// LDADD Ws, Wt, [Xn] and the other read-modify-write operations
-		// (LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP;
-		// translate.go, atomic): a write along the checked write TLB
-		// entry through x17 (the host address of the page with the
-		// address's offset in it), Ws read as the operand and the old
-		// value written to Wt (a home or a scratch, whose value is then
-		// stored).
-		if bits(w, 9, 5) != uint32(t1) {
-			return nil, true, v.fail(i, "an atomic not through x17")
-		}
-		c := r.get(uint32(t1))
-		if c.k != kHostAddr {
-			return nil, true, v.fail(i, "an atomic without a TLB check of its address")
-		}
-		bytes := int64(1) << bits(w, 31, 30)
-		if err := checked(c, true, bytes); err != nil {
-			return nil, true, err
-		}
-		if err := read(bits(w, 20, 16), false); err != nil {
-			return nil, true, err
-		}
-		if err := write(bits(w, 4, 0), false); err != nil {
-			return nil, true, err
-		}
-		return all(r), true, nil
-	case w&0x3fa07c00 == 0x08a07c00 && bits(w, 31, 30) >= 2: // LSE CAS (W or X)
-		// CAS Ws, Wt, [Xn] (translate.go, atomic): a write along the
-		// checked write TLB entry through x17; the old value to Ws (a
-		// home or a scratch, whose value is then stored) and Wt read.
-		if bits(w, 9, 5) != uint32(t1) {
-			return nil, true, v.fail(i, "an atomic not through x17")
-		}
-		c := r.get(uint32(t1))
-		if c.k != kHostAddr {
-			return nil, true, v.fail(i, "an atomic without a TLB check of its address")
-		}
-		bytes := int64(1) << bits(w, 31, 30)
-		if err := checked(c, true, bytes); err != nil {
-			return nil, true, err
-		}
-		ws, wt := bits(w, 20, 16), bits(w, 4, 0)
-		if err := read(ws, false); err != nil {
-			return nil, true, err
-		}
-		if err := read(wt, false); err != nil {
-			return nil, true, err
-		}
-		if err := write(ws, false); err != nil {
-			return nil, true, err
-		}
-		return all(r), true, nil
 	case w&0x3b200c00 == 0x38200800: // single register, register offset
 		d := decode(w)
-		if d.op != opLoadStore || d.mode != modeReg || d.rn != uint32(t1) || (d.rm != uint32(t2) && d.rm != uint32(t3)) || d.option != 3 || d.amount != 0 {
-			return nil, true, v.fail(i, "a guest access not through x17 + x24 or x27")
+		if d.op != opLoadStore || d.mode != modeReg || d.rn != uint32(t1) || d.rm != uint32(t2) || d.option != 3 || d.amount != 0 {
+			return nil, true, v.fail(i, "a guest access not through x17 + x24")
 		}
-		c, o := r.get(uint32(t1)), r.get(d.rm)
+		c, o := r.get(uint32(t1)), r.get(uint32(t2))
 		if c.k != kChecked || o.k != kOffset || o.ver != c.ver {
 			return nil, true, v.fail(i, "a guest access without a TLB check of its address")
-		}
-		// The structure element accesses go through t0 (the loaded bytes
-		// to INS/DUP, a store's bytes from UMOV).
-		if d.rm == uint32(t3) {
-			// Whole registers (16 bytes; 8 bytes: LDR/STR D/Q via another
-			// case) are V registers; the element moves go through x16.
-			if !d.simd && d.rt != uint32(t0) {
-				return nil, true, v.fail(i, "a structure element access into x%d not x16", d.rt)
-			}
-			if err := checked(c, !d.load, int64(1)<<d.size); err != nil {
-				return nil, true, err
-			}
-			return all(r), true, nil
 		}
 		if err := checked(c, !d.load, int64(1)<<d.size); err != nil {
 			return nil, true, err
@@ -1565,53 +1321,95 @@ func (v *verifier) guestAccess(i int, r regs, all func(regs) []edge) ([]edge, bo
 			return nil, true, err
 		}
 		return all(r), true, nil
-	case w&0x3f600c00 == 0x3c600800: // LDR/STR of a V register, register offset (D: size 3, Q: size 0 + bit 30)
-		// The structure instructions' accesses: base x17 (the checked
-		// page), index x27 (the offset in the page, kOffset), no scaling;
-		// load/opc by bit 22; the register is a V register (no host
-		// registers). B/H/S/D/Q by size: 0..3 for B..D, Q is 0x3c60 68
-		// with bit 30 (size 01? the encoding: size=00 opc=11 V=1 Q=0, or
-		// size=01 for Ft). Accept the encodings the translator emits:
-		// 0x3c606800 (B..D, opc 11/01 by L) and 0x3ce06800 (Q).
-		load := w&(1<<22) != 0
-		size := bits(w, 31, 30)
-		var bytes int64
-		switch {
-		case w&0xffe00c00 == 0x3c600800: // B, H, S, D: 1<<size bytes
-			bytes = 1 << size
-		case w&0xffe00c00 == 0x3ce00800: // Q: 16 bytes
-			bytes = 16
-		default:
-			return nil, true, v.fail(i, "a V register access of another size")
+	case w&0x3f200c00 == 0x38200000, w&0x3fa07c00 == 0x08a07c00, w&0xbfa07c00 == 0x08207c00: // LSE: LD<op>, SWP; CAS; CASP
+		d := decode(w)
+		if d.op != opAtomic || d.rn != uint32(t1) {
+			return nil, true, v.fail(i, "an atomic access not through x17")
 		}
-		c, o := r.get(uint32(t1)), r.get(uint32(t2))
-		if bits(w, 20, 16) != uint32(t2) || c.k != kChecked || o.k != kOffset || o.ver != c.ver {
-			return nil, true, v.fail(i, "a V register access without a TLB check of its address")
+		c := r.get(uint32(t1))
+		if c.k != kHostAddr {
+			return nil, true, v.fail(i, "an atomic access without a TLB check of its address")
 		}
-		if err := checked(c, !load, bytes); err != nil {
+		// CASP: of two registers each (Rs, Rs+1; Rt, Rt+1), the bytes of
+		// both.
+		bits, regs := d.size, uint32(1)
+		if d.pair {
+			bits, regs = bits+1, 2
+		}
+		if err := checked(c, true, int64(1)<<bits); err != nil {
+			return nil, true, err
+		}
+		// An unaligned atomic faults on the host (no FEAT_LSE2 needed):
+		// t0, whose offset in its page x17 holds, was tested aligned.
+		if a := r.get(uint32(t0)); a.k != kGuest || a.ver != c.ver || uint32(a.aligned) < bits {
+			return nil, true, v.fail(i, "an atomic access whose address was not tested aligned")
+		}
+		for k := range regs {
+			if d.rm+k == uint32(t1) || d.rt+k == uint32(t1) {
+				return nil, true, v.fail(i, "an atomic access with its address as an operand")
+			}
+		}
+		for k := range regs {
+			if err := read(d.rm+k, false); err != nil {
+				return nil, true, err
+			}
+			if d.cas {
+				if err := read(d.rt+k, false); err != nil {
+					return nil, true, err
+				}
+			}
+		}
+		for k := range regs {
+			g := d.rt + k
+			if d.cas {
+				g = d.rm + k
+			}
+			if err := write(g, false); err != nil {
+				return nil, true, err
+			}
+		}
+		return all(r), true, nil
+	case w&0x3ffffc00 == 0x08dffc00, w&0x3ffffc00 == 0x089ffc00: // LDAR, STLR
+		d := decode(w)
+		if d.op != opLoadStore || !d.aligned || d.rn != uint32(t1) {
+			return nil, true, v.fail(i, "an ordered access not through x17")
+		}
+		c := r.get(uint32(t1))
+		if c.k != kHostAddr {
+			return nil, true, v.fail(i, "an ordered access without a TLB check of its address")
+		}
+		if err := checked(c, !d.load, int64(1)<<d.size); err != nil {
+			return nil, true, err
+		}
+		// An unaligned one faults on the host: t0, whose offset in its
+		// page x17 holds, was tested aligned.
+		if a := r.get(uint32(t0)); a.k != kGuest || a.ver != c.ver || uint32(a.aligned) < d.size {
+			return nil, true, v.fail(i, "an ordered access whose address was not tested aligned")
+		}
+		if d.load {
+			if err := write(d.rt, false); err != nil {
+				return nil, true, err
+			}
+		} else if err := read(d.rt, false); err != nil {
 			return nil, true, err
 		}
 		return all(r), true, nil
-	case w&0xffe00c00 == 0x38600800 || w&0xffe00c00 == 0x38200800: // LDR/STR (B..X, W..X) register offset, no scaling: the structure elements
-		load := w&(1<<22) != 0
-		bytes := int64(1) << bits(w, 31, 30)
-		c, o := r.get(uint32(t1)), r.get(uint32(t2))
-		if bits(w, 20, 16) != uint32(t2) {
-			// Not the structure form: fall through to the other rules?
-			return nil, true, v.fail(i, "a guest access not through t1 + t2")
+	case w&0xbfbf0000 == 0x0c000000, w&0xbf9f0000 == 0x0d000000: // load or store structures, no post-index
+		s, ok := decodeVecStruct(w)
+		if !ok {
+			return nil, true, v.fail(i, "a structure access of a form kwemu refuses")
 		}
-		if c.k != kChecked || o.k != kOffset || o.ver != c.ver {
-			return nil, true, v.fail(i, "a guest access without a TLB check of its address")
+		if s.rn != uint32(t1) {
+			return nil, true, v.fail(i, "a structure access not through x17")
 		}
-		if err := checked(c, !load, bytes); err != nil {
+		c := r.get(uint32(t1))
+		if c.k != kHostAddr {
+			return nil, true, v.fail(i, "a structure access without a TLB check of its address")
+		}
+		if err := checked(c, !s.load, s.bytes()); err != nil {
 			return nil, true, err
 		}
-		// The general register of the element access is a scratch (t0):
-		// the translator's own, not a guest register.
-		if t := bits(w, 4, 0); t != uint32(t0) {
-			return nil, true, v.fail(i, "a structure element access into x%d not x16", t)
-		}
-		return all(r), true, nil
+		return all(r), true, nil // of V registers only
 	case w&0x3b800000 == 0x29000000: // pair, signed offset
 		d := decode(w)
 		if d.op != opLoadStore || !d.pair || d.mode != modeOffset || d.rn != uint32(t1) {

@@ -4,9 +4,7 @@ package translate
 //
 // Host registers while translated code runs:
 //
-//	x0-x15, x19-x23       guest registers: 0-15, and 27, 29, 16, 25, 28
-//	                      in 19-23
-//	x30                   the guest's sp
+//	x0-x15, x19-x23, x30  the guest registers of the same numbers
 //	x25 (regS)            the state: S below
 //	x26 (regBudget)       instructions left; translated code returns
 //	                      when it would go negative
@@ -14,11 +12,7 @@ package translate
 //	x18, x28, x29, sp     never touched (the platform register, Go's g,
 //	                      the frame pointer and the goroutine's stack)
 //
-// The other guest registers (x17, x18, x24, x26, LR and the guest
-// registers Go's code barely uses: x30 is the guest's LR) live in the
-// state. sp is the most used base register of compiled Go code (half its
-// memory accesses), so it has host x30 rather than LR, which is in the
-// state instead; an access through sp is then no state load.
+// The other guest registers (x16-x18, x24-x29 and sp) live in the state.
 // The guest's NZCV is the host's.
 //
 // The state, at S:
@@ -41,11 +35,11 @@ package translate
 //	              pc, two ways a set (index and index ^ jumpWay); the tag
 //	              is pc XOR the epoch (miscEpoch), so that a new epoch
 //	              empties the cache at once
+//	linkedOffset  the addresses of the slots the unlinked stub linked
+//	              since Go took its notes (miscLinked), linkedRing of them
 //	linksOffset   the link slots: maxLinks of {the address a link goes to,
 //	              its pc}, a link's slot read as [x25, x17, LSL #3] with
 //	              x17 = linkIndex(slot)
-//	linkedOffset  the addresses of the slots the unlinked stub linked
-//	              since Go took its notes (miscLinked), linkedRing of them
 //
 // The guest's V registers stay in struct kw_regs, at the host address
 // miscVRegs; translated code keeps them in the host's V0-V31.
@@ -60,30 +54,16 @@ const (
 )
 
 // home is the host register of each guest register (0-30, and 31 for
-// sp), or noHome for those that live in the state. The host registers
-// 0-15, 19-23 and 30 hold guest registers. Go's compiled code leans on
-// the registers Go reserves for the assembler's temp, the frame pointer
-// and the goroutine pointer (R27, R29, R28) and on R16, R25; they have
-// homes in host 19-23 (whose guest registers 19-23 Go rarely uses, and
-// which live in the state instead), so that a use of them is a register
-// rather than a state load or store. R14 and R15 keep their homes: they
-// pass arguments and returns, and trading their homes for R17 and R26
-// cost more in hot code than it saved. Host x30 holds sp: [sp, #off]
-// memory operands are the commonest of compiled Go code, while LR (guest
-// 30) is read and written far less often and sits in the state.
+// sp), or noHome for those that live in the state.
 var home = func() (h [32]reg) {
 	for g := range h {
-		h[g] = noHome
+		switch {
+		case g <= 15, g >= 19 && g <= 23, g == 30:
+			h[g] = reg(g)
+		default:
+			h[g] = noHome
+		}
 	}
-	for g := reg(0); g <= 15; g++ {
-		h[g] = g
-	}
-	h[guestSP] = 30
-	h[27] = 19
-	h[29] = 20
-	h[16] = 21
-	h[25] = 22
-	h[28] = 23
 	return h
 }()
 
@@ -107,14 +87,19 @@ const (
 	miscVRegs           // host address of struct kw_regs's V registers
 	miscLinkSlot        // the unlinked stub's slot
 	miscLinked          // the slots the unlinked stub linked since Go took its notes (state.linked; CPU.drainLinked), linkedRing if more
-	miscHostFPCR        // the host's FPCR and FPSR while translated code runs
+	miscHostFPCR        // the host's FPCR and FPSR (amd64: its MXCSR) while translated code runs
 	miscHostFPSR
 	miscFPState  // 1: the guest's FPCR and FPSR are in the host's (stubFPLoad)
 	miscResvAddr // the exclusive monitor (opExclusive): its address, ^0 when closed
 	miscResvSize // and its bytes
 	miscPCReturn // stubPageCache: where to go on (x17 as it was called)
 	miscPCSlot   // and the page cache it fills
-	miscCount    = 32
+	// The amd64 translator's MXCSR (x86stubs.go): stubFPSave's copy,
+	// which blocks never write, and where MXCSR is stored to be read or
+	// put to be loaded.
+	miscMXCSRSave
+	miscMXCSRTmp
+	miscCount = 32
 )
 
 const (
@@ -122,13 +107,22 @@ const (
 	tlbBits      = 10
 	tlbSets      = 1 << tlbBits
 	jumpOffset   = tlbOffset + tlbSets*64
-	jumpBits     = 14
+	jumpBits     = 16
 	jumpEntries  = 1 << jumpBits
-	linksOffset  = jumpOffset + jumpEntries*16 // the link slots
-	maxLinks     = 1 << 17
-	linkedOffset = linksOffset + maxLinks*16 // the slots linked since Go took its notes
+	linkedOffset = jumpOffset + jumpEntries*16 // the slots linked since Go took its notes
 	linkedBits   = 12
 	linkedRing   = 1 << linkedBits
+	linksOffset  = linkedOffset + linkedRing*8 // the link slots
+	// maxLinks: the slots of every chunk (chunks.go): chunk k has
+	// slotsPerChunk from k*slotsPerChunk on.
+	maxLinks = maxChunks * slotsPerChunk
+	// A link takes a slot and at least linkCodeBytes of its chunk, so
+	// that a chunk is full before its slots are. On arm64 its own code
+	// is 16 bytes (translate.go, jumpTo: MOVZ, MOVK, LDR, BR); on amd64
+	// 9 (MOV ECX, JMP [r15 + rcx*8]), but each comes with more of its
+	// own: a block's end with the block's charge (10 bytes or more), a
+	// conditional branch's side exit with its test and Jcc (9 or more).
+	linkCodeBytes = 16
 )
 
 // Why translated code returned, and what miscPC holds then.
@@ -139,7 +133,6 @@ const (
 	exitSyscall = 4 // an SVC retired: the guest pc past it
 	exitMiss    = 5 // a load or store missed the TLB: its access's host address
 	exitLoopIRQ = 6 // the interrupt word is set at a block's loop back: the block's host address
-	exitPoll    = 8 // the shared epoch changed or an IRQ is pending: the block's host address
 	exitStep    = 7 // Go runs an instruction (CPU.step), an exclusive one translated code leaves out: the host address of its site
 )
 
@@ -153,10 +146,10 @@ type state struct {
 	jump   [jumpEntries][2]uint64
 	// links are the link slots (translate.go, linkRef): zero pages until
 	// slots take them, so that only the slots in use cost memory.
-	links [maxLinks][2]uint64
 	// linked are the addresses of the slots the unlinked stub linked
 	// since Go took its notes, the first linkedRing of them (miscLinked).
 	linked [linkedRing]uint64
+	links  [maxLinks][2]uint64
 }
 
 const invalidTag = ^uint64(0)

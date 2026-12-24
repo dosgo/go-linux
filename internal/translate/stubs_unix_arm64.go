@@ -1,4 +1,4 @@
-//go:build (darwin && !ios) || linux || android
+//go:build (darwin && !ios) || linux
 
 package translate
 
@@ -14,12 +14,11 @@ package translate
 // return to enter.
 //
 // dispatch (x17 = guest pc): exit with exitIRQ if the interrupt word
-// is set; branch
-// to pc's translation if pc is word-aligned and below 2^48 and the jump
-// cache has it in the current epoch, else exit with exitLookup. The pc
-// it exits with, or looks up again, is the address the branch reaches
-// (untag: a top byte under a clear bit 55 reads as zero, as kwemu's BR,
-// BLR and RET read it).
+// is set; branch to pc's translation if pc is word-aligned and below
+// 2^48 and the jump cache has it in the current epoch, else exit with
+// exitLookup. The pc it exits with, or looks up again, is the address
+// the branch reaches (untag: a top byte under a clear bit 55 reads as
+// zero, as kwemu's BR, BLR and RET read it).
 //
 // unlinked (x17 = a link slot's number): what a link slot holds until
 // its block is linked: dispatch to the slot's pc, and on a hit link the
@@ -30,23 +29,12 @@ package translate
 //
 // No stub changes the flags.
 
-// homePairs and homeSingles are the guest registers that have a home,
-// in the order the stubs load and store them: pairs whose slots are
-// side by side (guest registers g and g+1), and singles.
-var homePairs, homeSingles = func() (pairs [][2]uint32, singles []uint32) {
-	for g := uint32(0); g < 32; g++ {
-		if home[g] == noHome {
-			continue
-		}
-		if g+1 < 32 && home[g+1] != noHome {
-			pairs = append(pairs, [2]uint32{g, g + 1})
-			g++
-			continue
-		}
-		singles = append(singles, g)
-	}
-	return pairs, singles
-}()
+// homes in the order the stubs load and store them: pairs at slot(g).
+var homePairs = [][2]uint32{
+	{0, 1}, {2, 3}, {4, 5}, {6, 7}, {8, 9}, {10, 11}, {12, 13}, {14, 15}, {19, 20}, {21, 22},
+}
+
+var homeSingles = []uint32{23, 30}
 
 // stubCode returns the stubs' code, the index of entry, and the index of
 // each stub.
@@ -65,10 +53,10 @@ func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 	a.strImm(3, 30, regS, 8*miscHostLR)
 	regs()
 	for _, p := range homePairs {
-		a.ldpX(home[p[0]], home[p[1]], t0, 8*int64(p[0]))
+		a.ldpX(reg(p[0]), reg(p[1]), t0, 8*int64(p[0]))
 	}
 	for _, g := range homeSingles {
-		a.ldrImm(3, home[g], t0, 8*uint64(g))
+		a.ldrImm(3, reg(g), t0, 8*uint64(g))
 	}
 	vregs := func() { a.ldrImm(3, t0, regS, 8*miscVRegs) }
 	vregs()
@@ -87,10 +75,10 @@ func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 	a.strImm(3, t0, regS, 8*miscNZCV)
 	regs()
 	for _, p := range homePairs {
-		a.stpX(home[p[0]], home[p[1]], t0, 8*int64(p[0]))
+		a.stpX(reg(p[0]), reg(p[1]), t0, 8*int64(p[0]))
 	}
 	for _, g := range homeSingles {
-		a.strImm(3, home[g], t0, 8*uint64(g))
+		a.strImm(3, reg(g), t0, 8*uint64(g))
 	}
 	vregs()
 	for q := uint32(0); q < 32; q += 2 {

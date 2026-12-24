@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	stdnet "net"
 	"os"
 	"sync"
@@ -86,8 +87,21 @@ type CPUConfig struct {
 	// JIT is how the guest's code is compiled to native code of the
 	// host, if at all. The zero value, NoJIT, interprets it.
 	JIT JIT
+	// CodeMemoryBytes bounds the memory BasicBlockJIT's translations of
+	// the guest's code take on each of its processors (Count): the
+	// native code and what it needs to find and link it (block records,
+	// link slots, tables). Each processor's is reserved as the machine's
+	// address space, used as the guest runs code, and not counted in
+	// Limits.MemoryBytes. When it is full, the oldest translations (a
+	// 32 MiB part of the code) are dropped and their memory given back,
+	// and made again if the guest runs that code again, so that no guest
+	// can make the JIT take more. The zero value is
+	// DefaultCodeMemoryBytes; it is rounded down to 32 MiB, from 64 MiB
+	// to 1 GiB.
+	CodeMemoryBytes int64
 	// Count is how many processors the guest has, from 1 to MaxCPUs; 0
-	// is one. Each runs on a goroutine of its own, so a guest with
+	// is as many as Limits.CPUs takes (two for 1.5), or one without that
+	// limit. Each runs on a goroutine of its own, so a guest with
 	// several runs that many of its threads and processes at once on the
 	// host's cores (as many as GOMAXPROCS lets run). The kernel brings
 	// the processors after the first up shortly after boot, and each
@@ -96,14 +110,22 @@ type CPUConfig struct {
 	Count int
 }
 
+// DefaultCodeMemoryBytes is the memory BasicBlockJIT's translations take
+// at most on each processor when CPUConfig.CodeMemoryBytes is 0.
+const DefaultCodeMemoryBytes = 256 << 20
+
+// maxCodeMemoryBytes is the most CPUConfig.CodeMemoryBytes takes.
+const maxCodeMemoryBytes = 1 << 30
+
 // MaxCPUs is the most processors a machine has (CPUConfig.Count).
 const MaxCPUs = kernel.MaxCPUs
 
 // JIT is a way of compiling the guest's code to native code of the
 // host while it runs. Either maps executable memory into this process,
-// and compiles code the guest chooses. Either takes effect on arm64
-// Linux and macOS, in a process that may map memory executable;
-// elsewhere the processor stays on its interpreter.
+// and compiles code the guest chooses. Either takes effect on Linux and
+// macOS, in a process that may map memory executable, BasicBlockJIT on
+// amd64 and arm64 and RegionJIT on arm64; elsewhere the processor stays
+// on its interpreter.
 type JIT int
 
 const (
@@ -127,25 +149,31 @@ const (
 	// conditional branches, up to an unconditional branch or 64
 	// instructions), and runs the guest's code from those translations;
 	// the processor interprets code that has run less, and the
-	// instructions the translator leaves to it (vector arithmetic, LSE
-	// atomics and other rare ones). The guest's processor is arm64 too:
-	// most instructions are copied, with their memory accesses checked
-	// against the guest's page tables (through a TLB, and for accesses
-	// through the registers that hold long-lived pointers, the page the
-	// access before found), and branches within a page go from block to
-	// block. CPU-bound
-	// programs run about 4 to 13 times as fast, and starting one about 1.4
-	// times. Every translation is proved safe on its machine code before
-	// it runs (each memory access through a check of the guest's page
-	// tables with the right permission, each branch within the block or
-	// to the runtime's entry points, and a return to Go within a bounded
-	// time), and the processor interprets what is refused. As
-	// RegionJIT's code does, it keeps a load or store inside the guest's
-	// memory even while the processor speculates past a mispredicted
-	// check (Spectre variant 1): it adds its offset within a page to the
-	// host address of a page of the guest's memory (or of the unmapped
-	// page at address 0), reaching at most the few bytes just past it. Mispredicted branch targets (variant 2) are
-	// left to the processor's and the operating system's defenses.
+	// instructions the translator leaves to it: those the host's
+	// processor has no counterpart of (the optional ones an arm64 host
+	// lacks, such as the LSE atomics or the cryptographic ones; on amd64,
+	// those that need FMA, AES-NI or PCLMULQDQ where it lacks them), the
+	// system instructions without a fixed value, and other rare ones. On
+	// an arm64 host most instructions are copied, on an amd64 host each
+	// is translated to x86-64 code, floating-point, vector and atomic
+	// ones too. Memory accesses are checked against the guest's page
+	// tables (through a TLB, and on arm64, for accesses through the
+	// registers that hold long-lived pointers, the page the access before
+	// found), and direct branches go from block to block. CPU-bound
+	// programs run about 4 to 13 times as fast on an arm64 host (and
+	// starting one about 1.4 times), and about 3 to 6 times on an amd64
+	// one. Every translation is proved safe on its machine code before it
+	// runs (each memory access through a check of the guest's page tables
+	// with the right permission, each branch within the block or to the
+	// runtime's entry points, and a return to Go within a bounded time),
+	// and the processor interprets what is refused. As RegionJIT's code
+	// does, it keeps a load or store inside the guest's memory even while
+	// the processor speculates past a mispredicted check (Spectre
+	// variant 1): it adds its offset within a page to the host address of
+	// a page of the guest's memory (or of the unmapped page at address
+	// 0), reaching at most the few bytes just past it. Mispredicted
+	// branch targets (variant 2) are left to the processor's and the
+	// operating system's defenses.
 	BasicBlockJIT
 )
 
@@ -243,6 +271,24 @@ type Limits struct {
 	// default overcommit policy, New refuses a size above the host's RAM
 	// and swap.
 	MemoryBytes uint64
+	// CPUs is how much of the host's processor time the machine's
+	// processors may use together, in processors: 1.5 is 150 ms in every
+	// 100 ms, as docker's --cpus=1.5 is. It is from MinCPUs to MaxCPUs;
+	// zero is no limit. The number of processors the guest sees is
+	// CPU.Count, which is this rounded up unless it is set; a limit of
+	// that many or more limits nothing. The host holds the limit: a guest
+	// that has used more is stopped until the time is made up for, so it
+	// may run past the limit for a moment and keeps to it over a longer
+	// while. What counts is the time of the threads that run the guest,
+	// the boot and the guest's kernel included, and not time they wait.
+	// What the host does beside it (the machine's network connections, the
+	// Config's Programs, the Go scheduler's and collector's work on other
+	// threads) does not count. A restored machine has the limit of its own
+	// Config, not the saved machine's. On a system other than Linux,
+	// macOS, iOS, Windows and FreeBSD, New refuses a limit below the
+	// number of processors; on Windows, which counts a thread's time in
+	// steps of some 16 ms, the limit is less exact.
+	CPUs float64
 	// ExecTimeout, if non-zero, bounds the wall-clock time of one Exec or
 	// Cmd.Run: a program still running at the deadline is hung up.
 	ExecTimeout time.Duration
@@ -254,6 +300,9 @@ type Limits struct {
 	// process over the limit ends with exit code 126.
 	MaxHostPrograms int
 }
+
+// MinCPUs is the least Limits.CPUs can be: a hundredth of a processor.
+const MinCPUs = 0.01
 
 // DefaultMemoryBytes is the RAM of a machine whose Config sets none.
 const DefaultMemoryBytes = 256 << 20
@@ -394,14 +443,28 @@ func boot(config Config, snapshot *Snapshot, carrier func(*netrule.Access, egres
 	default:
 		return nil, fmt.Errorf("linux: unknown CPUConfig.JIT %v", config.CPU.JIT)
 	}
+	if b := config.CPU.CodeMemoryBytes; b < 0 || b > maxCodeMemoryBytes {
+		return nil, fmt.Errorf("linux: CPUConfig.CodeMemoryBytes %d is not between 0 and %d", b, maxCodeMemoryBytes)
+	}
 	if config.CPU.Count < 0 || config.CPU.Count > MaxCPUs {
 		return nil, fmt.Errorf("linux: CPUConfig.Count %d is not 1 to %d", config.CPU.Count, MaxCPUs)
 	}
+	// (Written so that a NaN is refused.)
+	if cpus := config.Limits.CPUs; cpus != 0 && !(cpus >= MinCPUs && cpus <= MaxCPUs) {
+		return nil, fmt.Errorf("linux: Limits.CPUs %g is not %g to %d", cpus, MinCPUs, MaxCPUs)
+	}
+	// A restored machine has its snapshot's processors by default.
+	count := config.CPU.Count
+	if count == 0 && snapshot == nil {
+		count = int(math.Ceil(config.Limits.CPUs))
+	}
 	cfg := kernel.Config{
 		MemoryBytes:        config.Limits.MemoryBytes,
-		CPUs:               config.CPU.Count,
 		JIT:                config.CPU.JIT == RegionJIT,
 		BasicBlockJIT:      config.CPU.JIT == BasicBlockJIT,
+		CodeMemoryBytes:    config.CPU.CodeMemoryBytes,
+		CPUs:               count,
+		CPULimit:           config.Limits.CPUs,
 		RandomizeAddresses: config.System.RandomizeAddresses,
 	}
 	if cfg.MemoryBytes == 0 && snapshot == nil {
@@ -575,7 +638,7 @@ func (vm *Machine) stopped() error {
 // dialSession connects to the guest's session service, waiting for the
 // guest to bring it up.
 func (vm *Machine) dialSession(ctx context.Context) (*vsock.Conn, error) {
-	const retry = 2 * time.Millisecond
+	start := time.Now()
 	for {
 		conn, err := vm.kernel.DialVsock(ctx, session.Port)
 		switch {
@@ -592,9 +655,17 @@ func (vm *Machine) dialSession(ctx context.Context) (*vsock.Conn, error) {
 			return nil, ctx.Err()
 		case <-vm.kernel.Done():
 			return nil, vm.stopped()
-		case <-time.After(retry):
+		case <-time.After(redialAfter(time.Since(start))):
 		}
 	}
+}
+
+// redialAfter is how long to wait before the guest is dialed again that has
+// refused for the time waited. The guest's kernel answers each dial, so the
+// waits grow with that time: a guest of little processor time
+// (Limits.CPUs) would else use it for the answers instead of coming up.
+func redialAfter(waited time.Duration) time.Duration {
+	return max(2*time.Millisecond, waited/100)
 }
 
 // Result is how a program run by Exec ended.

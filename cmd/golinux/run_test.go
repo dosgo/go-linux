@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,6 +52,21 @@ func TestRunEndsAsTheProgramDoes(t *testing.T) {
 	}
 }
 
+// -jit compiles the guest's code with the JIT it names (on a host where
+// none runs, the program runs all the same); another name is refused.
+func TestRunJIT(t *testing.T) {
+	useTestCache(t)
+	image := testImage(t)
+	for _, jit := range []string{"none", "basicblock", "region"} {
+		if code, stdout, stderr := call(t, "", func() int { return run([]string{"-jit", jit, image, "echo ran"}) }); code != 0 || stdout != "ran\n" || stderr != "" {
+			t.Errorf("-jit %s: exit code %d, stdout %q, stderr %q", jit, code, stdout, stderr)
+		}
+	}
+	if code, _, stderr := call(t, "", func() int { return run([]string{"-jit", "fast", image, "true"}) }); code != 125 || !strings.Contains(stderr, "-jit fast") {
+		t.Errorf("-jit fast: exit code %d, stderr %q; want 125 and the flag named", code, stderr)
+	}
+}
+
 // -v mounts a directory of the host, read-only with :ro; -m gives the
 // machine its memory.
 func TestRunMountsHostDirectories(t *testing.T) {
@@ -70,6 +86,29 @@ busybox awk '/^MemTotal:/ { print ($2 > 128 * 1024) ? "more than 128 MiB" : "128
 	}
 	if content, err := os.ReadFile(filepath.Join(written, "out")); err != nil || string(content) != "written\n" {
 		t.Errorf("the file the program wrote to the host: %q, %v", content, err)
+	}
+}
+
+// --cpus gives the machine its processor time, and as many processors as
+// that takes; it has one otherwise. More than a machine can have is
+// refused.
+func TestRunOnSeveralProcessors(t *testing.T) {
+	useTestCache(t)
+	image := testImage(t)
+	for _, c := range []struct {
+		flags  []string
+		code   int
+		stdout string
+	}{
+		{nil, 0, "1\n"},
+		{[]string{"--cpus", "2"}, 0, "2\n"},
+		{[]string{"--cpus", "1.5"}, 0, "2\n"},
+		{[]string{"--cpus", "17"}, 125, ""},
+	} {
+		code, stdout, stderr := call(t, "", func() int { return run(append(c.flags, image, "busybox nproc")) })
+		if code != c.code || stdout != c.stdout || (stderr != "") != (c.code != 0) {
+			t.Errorf("run %q: exit code %d, stdout %q, stderr %q", c.flags, code, stdout, stderr)
+		}
 	}
 }
 

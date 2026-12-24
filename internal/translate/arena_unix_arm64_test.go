@@ -7,12 +7,9 @@ import (
 	"testing"
 )
 
-// fill uses up the arena: the next block placed resets it.
-func (a *arena) fill() { a.used = len(a.mem) }
-
 // Close gives the code memory back, once: a second Close does nothing.
 func TestCloseReleasesTheCode(t *testing.T) {
-	c, err := New()
+	c, err := New(0)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -30,7 +27,7 @@ func TestCloseReleasesTheCode(t *testing.T) {
 // Translated code is never writable outside the translator's writes: a
 // store into the stubs, or into code just written, faults.
 func TestCodeIsNotWritable(t *testing.T) {
-	a, err := newArena()
+	a, err := newArena(minChunks)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -44,10 +41,10 @@ func TestCodeIsNotWritable(t *testing.T) {
 	if !faulted(0) {
 		t.Error("a store into the stubs did not fault")
 	}
-	if err := a.write(a.start, []uint32{0xd503201f}); err != nil {
+	if err := a.write(a.ring.start, []uint32{0xd503201f}); err != nil {
 		t.Fatal(err)
 	}
-	if !faulted(a.start) {
+	if !faulted(a.ring.start) {
 		t.Error("a store into code just written did not fault")
 	}
 }

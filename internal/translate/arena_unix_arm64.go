@@ -1,4 +1,4 @@
-//go:build (darwin && !ios) || linux || android
+//go:build (darwin && !ios) || linux
 
 package translate
 
@@ -12,94 +12,93 @@ import (
 func enter(entry, target, s uintptr, budget int64) int64
 func enterSync(entry, target, s uintptr, budget int64) int64
 func syncCode(start, end uintptr)
-func syncCode2(write, exec, n uintptr)
 
-// arenaSize is the address space reserved for translated code: every
-// branch from a block to a stub must reach it (B: +-128 MiB).
-const arenaSize = 64 << 20
-
-// arena is the memory of translated code: the stubs, then blocks, one
-// after the other until it is full; then it starts over after the
-// stubs. Code is never writable and executable at once: it is writable
-// only while the translator writes it (reserveCode, writable,
-// executable): the pages written, for the whole process (mprotect); on
-// macOS where threads switch MAP_JIT memory, the arena, for the
-// translator's thread alone.
+// arena is the memory of translated code: a ring of chunks (chunks.go),
+// each of the stubs, then blocks. A block lies in one chunk and branches
+// to that chunk's stubs, within reach of a B. The stubs are the same
+// code in each chunk (they branch only among themselves), written when a
+// block first goes into it. Code is never writable and executable at
+// once: it is writable only while the translator writes it (reserveCode,
+// writable, executable): the pages written, for the whole process
+// (mprotect); on macOS where threads switch MAP_JIT memory, the arena,
+// for the translator's thread alone.
 type arena struct {
-	mem   []byte // executable mapping
-	wmem  []byte // writable mapping of the same pages (nil: writable by mprotect)
+	mem   []byte
 	base  uintptr
-	used  int
-	stubs [numStubs]uintptr
+	ring  ring
+	stubs [numStubs]uintptr // the first chunk's
 	entry uintptr
-	// start is where blocks begin, after the stubs.
-	start int
+	// stubbed: each chunk has its stubs (written the first time a block
+	// goes into it).
+	stubbed []bool
+	// stubCode is the stubs' code, which each chunk has at its start.
+	stubCode []uint32
 	// fresh: code was written since translated code last ran.
 	fresh bool
-	// state is the memory of the CPU's state (newState).
-	state []byte
+	// state is the memory of the CPU's state (newState): accessible up
+	// to its link slots, and of each chunk's slots the first
+	// linksOpen[k] bytes.
+	state     []byte
+	linksOpen [maxChunks]int
 }
 
-func newArena() (*arena, error) {
-	mem, wmem, err := reserveCode()
+// newArena reserves an arena of chunks chunks.
+func newArena(chunks int) (*arena, error) {
+	mem, err := reserveCode(chunks * arenaChunk)
 	if err != nil {
 		return nil, fmt.Errorf("translate: reserving code memory: %w", err)
 	}
-	a := &arena{mem: mem, wmem: wmem, base: uintptr(unsafe.Pointer(unsafe.SliceData(mem)))}
+	a := &arena{mem: mem, base: uintptr(unsafe.Pointer(unsafe.SliceData(mem)))}
 	stubs, entry, offs := stubCode()
+	a.stubCode = stubs
 	if err := a.write(0, stubs); err != nil {
-		_ = a.release()
+		syscall.Munmap(mem) //nolint:errcheck // the error above is the one to report
 		return nil, err
 	}
+	a.ring = newRing(chunks, align(4*len(stubs)))
+	a.stubbed = make([]bool, chunks)
+	a.stubbed[0] = true
 	a.entry = a.base + uintptr(4*entry)
 	for i, o := range offs {
 		a.stubs[i] = a.base + uintptr(4*o)
 	}
-	a.start = align(4 * len(stubs))
-	a.used = a.start
 	a.fresh = true
 	return a, nil
 }
 
-func align(n int) int { return (n + 15) &^ 15 }
-
-// fits reports whether a translation of n words fits the arena.
-func (a *arena) fits(n int) bool { return a.used+4*n <= len(a.mem) }
-
-// place writes a translation and returns its address; false when the
-// arena is full.
-func (a *arena) place(t translation) (uintptr, bool, error) {
+// place writes a translation into the current chunk, which it fits
+// (ring.fits), and returns its address.
+func (a *arena) place(t translation) (uintptr, error) {
 	n := 4 * len(t.words)
-	if a.used+n > len(a.mem) {
-		return 0, false, nil
+	if !a.ring.fits(n) {
+		panic("translate: a translation placed where it does not fit")
 	}
-	addr := a.base + uintptr(a.used)
+	k := a.ring.cur
+	if !a.stubbed[k] {
+		if err := a.write(k*arenaChunk, a.stubCode); err != nil {
+			return 0, err
+		}
+		a.stubbed[k] = true
+	}
+	off := a.ring.spot()
+	addr := a.base + uintptr(off)
+	stubs := a.base + uintptr(k*arenaChunk)
 	words := append([]uint32(nil), t.words...)
 	for _, r := range t.refs {
-		off := (int64(a.stubs[r.stub]) - int64(addr) - 4*int64(r.at)) / 4
+		target := int64(a.stubs[r.stub]-a.base) + int64(stubs)
+		off := (target - int64(addr) - 4*int64(r.at)) / 4
 		words[r.at] = 0x14000000 | uint32(off)&0x3ffffff
 	}
-	if err := a.write(a.used, words); err != nil {
-		return 0, false, err
+	if err := a.write(off, words); err != nil {
+		return 0, err
 	}
-	a.used = align(a.used + n)
-	return addr, true, nil
+	a.ring.took(n)
+	return addr, nil
 }
-
-// reset forgets every block: the next one goes after the stubs.
-func (a *arena) reset() { a.used = a.start }
 
 // write puts words at byte offset off, through a writable window over
 // the pages they cover, closed again whatever happens meanwhile.
 func (a *arena) write(off int, words []uint32) (err error) {
-	if a.wmem != nil {
-		for i, w := range words {
-			binary.LittleEndian.PutUint32(a.wmem[off+4*i:], w)
-		}
-		syncCode2(uintptr(unsafe.Pointer(&a.wmem[off])), a.base+uintptr(off), uintptr(4*len(words)))
-		a.fresh = true
-		return nil
-	}
 	page := syscall.Getpagesize()
 	lo := off &^ (page - 1)
 	hi := (off + 4*len(words) + page - 1) &^ (page - 1)
@@ -120,10 +119,10 @@ func (a *arena) write(off int, words []uint32) (err error) {
 	return nil
 }
 
-// reserveProtected reserves the arena's address space, inaccessible
-// until the translator writes it.
-func reserveProtected() ([]byte, error) {
-	return syscall.Mmap(-1, 0, arenaSize, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
+// reserveProtected reserves size bytes of address space for the arena,
+// inaccessible until the translator writes it.
+func reserveProtected(size int) ([]byte, error) {
+	return syscall.Mmap(-1, 0, size, syscall.PROT_NONE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
 }
 
 // protectWritable makes the arena's pages win writable, and not
@@ -157,7 +156,7 @@ func (a *arena) run(target uintptr, s *state, budget int64) int64 {
 // Available reports whether translated code runs here: arm64 Linux and
 // macOS, in a process that may map memory executable.
 func Available() error {
-	a, err := newArena()
+	a, err := newArena(minChunks)
 	if err != nil {
 		return err
 	}
@@ -171,12 +170,6 @@ func (a *arena) release() error {
 	}
 	err := syscall.Munmap(a.mem)
 	a.mem = nil
-	if a.wmem != nil {
-		if e := syscall.Munmap(a.wmem); err == nil {
-			err = e
-		}
-		a.wmem = nil
-	}
 	if a.state != nil {
 		if e := syscall.Munmap(a.state); err == nil {
 			err = e
@@ -184,17 +177,4 @@ func (a *arena) release() error {
 		a.state = nil
 	}
 	return err
-}
-
-// newState maps the memory of a CPU's state: zero pages the system
-// gives as they are first touched, so that the link slots cost memory
-// only as they are taken (the garbage collector would clear a reused
-// allocation all through). It goes with the arena (release).
-func (a *arena) newState() (*state, error) {
-	mem, err := syscall.Mmap(-1, 0, int(unsafe.Sizeof(state{})), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
-	if err != nil {
-		return nil, fmt.Errorf("translate: mapping the state: %w", err)
-	}
-	a.state = mem
-	return (*state)(unsafe.Pointer(unsafe.SliceData(mem))), nil
 }

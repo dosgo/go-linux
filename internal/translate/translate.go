@@ -3,7 +3,6 @@ package translate
 import (
 	"fmt"
 	mathbits "math/bits"
-	"sync"
 )
 
 // Translation of one block of guest code into host code.
@@ -45,9 +44,21 @@ const (
 	stubBudget          // x17 = the block's host address: exitBudget
 	stubLoopIRQ         // x17 = the block's host address: exitLoopIRQ
 	stubMiss            // x17 = an access's host address: exitMiss
-	stubFPLoad          // x17 = return address: the guest's FPCR and FPSR into the host's
+	stubFPLoad          // x17 (amd64: rdx) = return address: the guest's FPCR and FPSR into the host's
 	stubStep            // x17 = a site of an instruction for Go to run: exitStep
 	stubUnlinked        // x17 = a link slot: dispatch to its pc and link it
+	// amd64 only (x86stubs.go), rdx = return address: MXCSR kept in the
+	// state with its flags cleared; rounding toward zero; back to the
+	// kept one with eax's flags added; and eax = its flags.
+	stubFPSave
+	stubFPRoundZero
+	stubFPDone
+	stubFPFlags
+	// stubCAS16 (amd64 only, rdx = return address): CASP of X registers,
+	// a 16-byte compare-and-swap at rdi + r8 (a checked page's write half
+	// and the offset in it) of rax:r10 with r9:r11; rax:rdx take what the
+	// memory held.
+	stubCAS16
 	// stubPageCache: the first of 12 (stubPageCacheOf), x16 = an access's
 	// address, x17 = its site, where it goes on with x17 its page, x27
 	// = its page cache: the TLB check, and the cache filled.
@@ -66,7 +77,7 @@ type builder struct {
 	// cold holds out-of-line code, emitted after the body: each is called
 	// with the word index its branch must reach.
 	cold  []coldCode
-	sites []uint32 // accesses: word index << 8 | instruction index
+	sites []uint32 // accesses: word index << 8 | instruction index (positions: isa.unit)
 	links []linkRef
 	pc    uint64 // the block's first instruction
 	n     int    // its instructions
@@ -82,19 +93,61 @@ type coldCode struct {
 	emit   func(b *builder)
 }
 
-// translation is the host code of the guest code at a pc.
+// translation is the host code of the guest code at a pc: words on an
+// arm64 host, code on an amd64 host (x86translate.go). Positions in it
+// (sites, links, refs) count words or bytes (isa.unit).
 type translation struct {
-	words []uint32 // host code
-	refs  []stubRef
-	n     int      // guest instructions; 0: the first one is kwemu's
-	sites []uint32 // its loads and stores (and meters): word index << 8 | instruction index
-	links []linkRef
+	words   []uint32 // arm64 host code
+	code    []byte   // amd64 host code
+	refs    []stubRef
+	x86Refs []x86Ref
+	n       int      // guest instructions; 0: the first one is kwemu's
+	sites   []uint32 // its loads and stores (and meters): position << 8 | instruction index
+	links   []linkRef
 	// metered: charged an instruction at a time (translateMetered).
 	metered bool
-	// fpEnv: the block has an instruction that depends on FPCR or sets FPSR
-	// and loads the guest's FP state (stubFPLoad); verify requires the
-	// ones that do to run with it.
-	fpEnv bool
+}
+
+// size is the bytes of t's host code.
+func (t *translation) size() int {
+	if t.code != nil {
+		return len(t.code)
+	}
+	return 4 * len(t.words)
+}
+
+// copyCode gives t a copy of its code of its own, to patch.
+func (t *translation) copyCode() {
+	if t.code != nil {
+		t.code = append([]byte(nil), t.code...)
+		return
+	}
+	t.words = append([]uint32(nil), t.words...)
+}
+
+// isa is a host instruction set's translator: arm64ISA or amd64ISA
+// (host, by the build).
+type isa struct {
+	unit             int // bytes of a position in a translation
+	translateUpTo    func(pc uint64, insns []uint32, features uint64, cpus bool, start func(pc uint64) bool) translation
+	translateMetered func(pc uint64, insns []uint32, features uint64, cpus bool) translation
+	// verify checks a translation whose links may take the slots from
+	// lo to hi.
+	verify func(pc uint64, t translation, lo, hi int, metered bool) error
+	// patchLink writes link index x into the link at position at.
+	patchLink func(t *translation, at int, x uint32)
+}
+
+var arm64ISA = isa{
+	unit:             4,
+	translateUpTo:    translateUpTo,
+	translateMetered: translateMetered,
+	verify:           verifyIn,
+	patchLink: func(t *translation, at int, x uint32) {
+		// MOVZ x17, #x & 0xffff; MOVK x17, #x >> 16, LSL #16.
+		t.words[at] = t.words[at]&^(0xffff<<5) | (x&0xffff)<<5
+		t.words[at+1] = t.words[at+1]&^(0xffff<<5) | (x>>16)<<5
+	},
 }
 
 // linkRef is an exit to a pc other than the block's own start (that is
@@ -122,14 +175,14 @@ type linkRef struct {
 // translateBlock translates the guest instructions insns, which start
 // at pc and stay in one page.
 func translateBlock(pc uint64, insns []uint32) translation {
-	return translate(pc, insns, false, nil, false)
+	return translate(pc, insns, false, ISAKwemu, false, nil)
 }
 
 // translateUpTo is translateBlock that also ends the block before an
 // instruction at whose pc a block starts already (start), and links to
 // it: superblocks share their tails rather than copy them.
-func translateUpTo(pc uint64, insns []uint32, cpus bool, start func(pc uint64) bool) translation {
-	return translate(pc, insns, false, start, cpus)
+func translateUpTo(pc uint64, insns []uint32, features uint64, cpus bool, start func(pc uint64) bool) translation {
+	return translate(pc, insns, false, features, cpus, start)
 }
 
 // translateMetered translates the block at pc as translateBlock does,
@@ -139,27 +192,31 @@ func translateUpTo(pc uint64, insns []uint32, cpus bool, start func(pc uint64) b
 // fit the budget left, so that translated code retires exactly the
 // budget (KW_EV_BUDGET at exactly 0) where kwemu would otherwise run
 // the rest.
-func translateMetered(pc uint64, insns []uint32, cpus bool) translation {
-	return translate(pc, insns, true, nil, cpus)
+func translateMetered(pc uint64, insns []uint32, features uint64, cpus bool) translation {
+	return translate(pc, insns, true, features, cpus, nil)
 }
 
-// insnPool reuses the decoded instructions of a translation: the slice
-// is large (an insn per guest instruction) and a translation happens
-// many times a second on each CPU.
-var insnPool = sync.Pool{New: func() any {
-	s := make([]insn, 0, 32)
-	return &s
-}}
+// arm64Takes says whether the arm64 translator takes instruction i
+// (decoded): all but a CASP of a register pair that is not in its homes
+// (a host pair: an even register and the next), which it runs as it is.
+func arm64Takes(i insn) bool {
+	if i.op != opAtomic || !i.pair {
+		return true
+	}
+	for _, g := range []uint32{i.rm, i.rm + 1, i.rt, i.rt + 1} {
+		if g != 31 && home[g] != reg(g) {
+			return false
+		}
+	}
+	return true
+}
 
-// translate translates the block at pc for a guest with one CPU, or with
-// several (cpus; forCPUs).
-func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bool, cpus bool) translation {
-	isp := insnPool.Get().(*[]insn)
-	ds := (*isp)[:0]
-	defer func() {
-		*isp = ds[:0]
-		insnPool.Put(isp)
-	}()
+// translate translates the instructions from pc on that it takes: those
+// decode takes, of the guest's features enabled, for a guest with one
+// CPU or with several (cpus; forCPUs).
+func translate(pc uint64, insns []uint32, metered bool, features uint64, cpus bool, start func(pc uint64) bool) translation {
+	var buf [maxBlock]insn
+	ds := buf[:0]
 	for _, w := range insns {
 		if len(ds) > 0 && start != nil && start(pc+4*uint64(len(ds))) {
 			break
@@ -168,7 +225,7 @@ func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bo
 		if cpus {
 			i = forCPUs(i)
 		}
-		if i.op == opFallback || i.op == opAtomic && !hostLSE {
+		if i.op == opFallback || needs(i)&^features != 0 || !arm64Takes(i) {
 			break
 		}
 		ds = append(ds, i)
@@ -179,22 +236,11 @@ func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bo
 	if len(ds) == 0 {
 		return translation{}
 	}
-	b := &builder{
-		a:       asm{w: make([]uint32, 0, 64)},
-		refs:    make([]stubRef, 0, 4),
-		cold:    make([]coldCode, 0, 4),
-		sites:   make([]uint32, 0, 4),
-		links:   make([]linkRef, 0, 2),
-		pc:      pc,
-		n:       len(ds),
-		metered: metered,
-	}
+	b := &builder{pc: pc, n: len(ds), metered: metered}
 	b.prologue()
-	fpEnv := false
 	for _, i := range ds {
 		if fpEnvWord(i.word) {
 			b.fpLoad()
-			fpEnv = true
 			break
 		}
 	}
@@ -219,7 +265,7 @@ func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bo
 		b.a.patch(c.branch, b.a.pos())
 		c.emit(b)
 	}
-	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered, fpEnv: fpEnv}
+	return translation{words: b.a.w, refs: b.refs, n: len(ds), sites: b.sites, links: b.links, metered: metered}
 }
 
 // forCPUs is what a guest with several CPUs makes of i (shared.go): its
@@ -227,7 +273,9 @@ func translate(pc uint64, insns []uint32, metered bool, start func(pc uint64) bo
 // operations, and its ISBs, which take the code other CPUs changed.
 func forCPUs(i insn) insn {
 	switch {
-	case i.op == opBarrier && isISB(i.word), i.op == opExclusive, i.op == opCLREX:
+	case i.op == opNOP && isBarrier(i.word):
+		i.op = opBarrier
+	case i.op == opNOP && isISB(i.word), i.op == opExclusive, i.op == opCLREX:
 		i.op = opFallback
 	}
 	return i
@@ -433,10 +481,7 @@ func (b *builder) insn(i insn) bool {
 		b.copyInsn(i)
 	case opNOP:
 	case opBarrier:
-		// DSB, DMB, ISB: the guest and the host are aarch64, so the
-		// host's own barrier has the guest's ordering across the host's
-		// threads (the guest's CPUs) and its effects.
-		b.a.emit(i.word)
+		b.a.dmbISH()
 	case opADR:
 		if i.rt != 31 {
 			v := b.insnPC() + uint64(i.off)
@@ -461,13 +506,6 @@ func (b *builder) insn(i insn) bool {
 				b.a.mrsFPCR(r) // the guest's while translated code runs
 			case sysFPSR:
 				b.a.mrsFPSR(r)
-			case sysCNTFRQ:
-				// The host's counter frequency: the guest's counter
-				// reads are the host's, so a spin loop (procyieldAsm)
-				// counts in the units its own counter gives.
-				b.a.mrsCounter(r, false)
-			case sysCNTVCT:
-				b.a.mrsCounter(r, true)
 			}
 			b.store(i.rt, r)
 		}
@@ -495,26 +533,21 @@ func (b *builder) insn(i insn) bool {
 			}
 		}
 	case opLoadStore:
-		if i.vstruct {
-			b.simdStruct(i)
-		} else {
-			b.loadStore(i)
-		}
+		b.loadStore(i)
+	case opVecStruct:
+		b.vecStruct(i)
 	case opDCZVA:
 		b.dcZVA(i)
 	case opExclusive:
 		b.exclusive(i)
-	case opAtomic:
-		b.atomic(i)
-	case opOrdered:
-		b.ordered(i)
 	case opCLREX:
 		b.closeMonitor()
+	case opAtomic:
+		b.atomic(i)
 	case opB:
 		target := b.insnPC() + uint64(i.off)
 		if i.link {
-			b.a.movConst(t0, b.insnPC()+4)
-			b.setReg(30, t0)
+			b.a.movConst(home[30], b.insnPC()+4)
 		}
 		b.jumpTo(target)
 		return true
@@ -548,8 +581,7 @@ func (b *builder) insn(i insn) bool {
 			b.a.ldur(t1, regS, slot(i.rn))
 		}
 		if i.link {
-			b.a.movConst(t0, b.insnPC()+4)
-			b.setReg(30, t0)
+			b.a.movConst(home[30], b.insnPC()+4)
 		}
 		b.toStub(stubDispatch)
 		return true
@@ -619,12 +651,6 @@ func (b *builder) copyInsn(i insn) {
 			b.a.stur(sc[g], regS, slot(g))
 		}
 	}
-	if i.zeroUpper {
-		// The scalar instruction left the upper 64 bits alone or with
-		// what a vector operation would keep: kwemu's scalar result has
-		// them zero (setVd). Vd = Vd's low half.
-		b.a.dupD(w & 31)
-	}
 }
 
 // loadStore emits a general-register load or store: the address, the
@@ -656,6 +682,12 @@ func (b *builder) loadStore(i insn) {
 			b.addConst(t0, base, i.imm)
 		}
 	}
+	if i.aligned && i.size > 0 {
+		b.a.andLowBits(t2, t0, i.size)
+		b.a.cbnz(true, t2, 0)
+		k := b.k
+		b.later(func(b *builder) { b.stepExit(k) })
+	}
 	// An offset that is no multiple of the bytes (a pair at a register's
 	// offset, an unaligned field) would fail the cache's alignment every
 	// time: the TLB checks it. (A post-index access is at the register's
@@ -679,6 +711,21 @@ func (b *builder) loadStore(i insn) {
 				b.store(i.rt2, r2)
 			}
 		}
+	} else if i.aligned {
+		// LDAR, STLR: the host's own, at the host address (t1 with t0's
+		// offset in its page), for their ordering, which a guest with
+		// several CPUs sees (a store-release that a later load-acquire
+		// must not pass, and the accesses around each).
+		b.a.insertPageOffset(t1, t0)
+		r1, _ := b.dataRegs(i, t3, t3)
+		w := uint32(0x089ffc00) // STLR: size 001000 1 0 0 11111 1 11111 Rn Rt
+		if i.load {
+			w = 0x08dffc00 // LDAR
+		}
+		b.a.emit(w | i.size<<30 | uint32(t1)<<5 | uint32(r1))
+		if i.load && i.rt != 31 {
+			b.store(i.rt, r1)
+		}
 	} else {
 		// The offset in the page apart (it depends on t0 only, so the
 		// access waits for no more than the page): t2.
@@ -698,228 +745,6 @@ func (b *builder) loadStore(i insn) {
 		b.addConst(t0, t0, i.imm)
 		b.setReg(i.rn, t0)
 	}
-}
-
-// simdStruct emits an AdvSIMD structure load or store (LD1..LD4, ST1..ST4,
-// LD1R..LD4R): the address, the TLB check of the vtotal bytes the
-// instruction moves, the accesses through the host address, and the
-// post-index writeback.
-//
-// The registers are vregs (1..4) registers of Q=1: 16 bytes each, Q=0:
-// 8 bytes each, at Vt, V(t+1), ... (wrapping V31 -> V0). In memory (the
-// Arm ARM's LD1..ST4 pseudocode):
-//
-//	LD1/ST1 multiple (vinter = 0): each register's lanes one after the
-//	other: Vt's lanes, then V(t+1)'s, ...
-//	LD2..LD4 / ST2..ST4 (vinter = 1): the structures interleaved:
-//	element e of Vt, V(t+1), ..., then element e+1 of each.
-//	Single-lane LD1..LD4 / ST1..ST4 (vinter = 0, vrep = 0, velem < 3 or
-//	one element per register): one velem-size element per register, at
-//	the registers' lane vlane; the elements are one after the other in
-//	memory. LD1R..LD4R (vrep): one element per register, replicated to
-//	every lane of the register.
-//
-// The emitted sequence:
-//
-//	t0 = Xn; tlbCheck of vtotal bytes (t0 kept, t1 = the host page)
-//	t2 = t0 & 0xfff (the first byte's offset in its page)
-//	accesses at [t1, t3]: "t3 = t2 + off" (ADD t3, t2, #off) then the
-//	access, the offsets ascending
-//	post-index: Xn = Xn + vtotal (or + Xm)
-//
-// Whole registers are LDR/STR D/Q at [t1, t3]: the velem = 4 form is a
-// 16-byte register (Q), velem = 3 a 64-bit element or D register. The
-// smaller elements go through the scratch general register t0 (free
-// here) with the SIMD move instructions below.
-func (b *builder) simdStruct(i insn) {
-	base := b.load(i.rn, t3)
-	b.addConst(t0, base, 0)
-	b.tlbCheck(!i.load, i.vtotal)
-	b.a.pageOffset(t2, t0)
-	b.simdStructAccess(i)
-	if i.mode == modePost {
-		base := b.load(i.rn, t3)
-		if i.vpostReg {
-			idx := zr
-			if i.rm != 31 {
-				idx = b.load(i.rm, t1)
-			}
-			b.a.addReg(t0, base, idx, 0)
-			b.setReg(i.rn, t0)
-		} else {
-			b.addConst(t0, base, i.imm)
-			b.setReg(i.rn, t0)
-		}
-	}
-}
-
-// simdStructAccess emits the accesses of the structure at [t1, t2 + off],
-// the offsets ascending. A register is 8 (Q=0) or 16 (Q=1) bytes,
-// vregs of them.
-//
-// The cases, from the instruction's fields:
-//
-//	velem = 4 (16-byte elements): the registers' 16 bytes are contiguous
-//	    (LD1/ST1 multiple Q=1, LD1R..LD4R with 16-byte elements).
-//	vinter = 1 (LD2..LD4 / ST2..ST4): element e of each register, in order.
-//	vrep (LD1R..LD4R): one element per register, replicated.
-//	otherwise: LD1..LD4 / ST1..ST4 one lane (Q=0: the lane of a D
-//	    register, lane 0; Q=1: lane vlane), and LD1 {v.1d}/{v.2d}.
-func (b *builder) simdStructAccess(i insn) {
-	eb := int64(1) << i.velem
-	regBytes := i.vtotal / int64(i.vregs)
-	switch {
-	case i.vmulti && i.vinter == 0:
-		// LD1/ST1 (multiple), 1..4 registers: the registers' whole bytes
-		// one after the other (Q=0: 8 bytes each, Q=1: 16), no lane.
-		sz := int(regBytes)
-		for r := uint32(0); r < uint32(i.vregs); r++ {
-			b.simdWhole(int64(r)*regBytes, sz, (i.rt+r)&31, i.load)
-		}
-		return
-	case i.velem == 4:
-		for r := uint32(0); r < uint32(i.vregs); r++ {
-			b.simdWhole(16*int64(r), 16, (i.rt+r)&31, i.load)
-		}
-	case i.vinter == 1:
-		if i.load && !i.vq {
-			// The D-register form writes the low 64 bits and zeroes the
-			// upper half (kwemu's setVec(Q=0)); clear before the lanes.
-			for r := uint32(0); r < uint32(i.vregs); r++ {
-				b.a.moviZero((i.rt + r) & 31)
-			}
-		}
-		off := int64(0)
-		lanes := regBytes / eb
-		for e := int64(0); e < lanes; e++ {
-			for r := uint32(0); r < uint32(i.vregs); r++ {
-				v := (i.rt + r) & 31
-				b.simdLane(off, i.velem, v, e, i.load)
-				off += eb
-			}
-		}
-	case i.vrep:
-		for r := uint32(0); r < uint32(i.vregs); r++ {
-			b.simdRep(eb*int64(r), i.velem, (i.rt+r)&31, i.load, i.vq)
-		}
-	default: // single-lane LD1..LD4 / ST1..ST4
-		for r := uint32(0); r < uint32(i.vregs); r++ {
-			v := (i.rt + r) & 31
-			b.simdLane(eb*int64(r), i.velem, v, int64(i.vlane), i.load)
-		}
-	}
-}
-
-// t3 = t2 + off, then an access.
-func (b *builder) at3(off int64) {
-	if off == 0 {
-		b.a.movReg(t3, t2)
-	} else {
-		b.a.addImm(t3, t2, uint64(off))
-	}
-}
-
-// simdWhole emits a whole register's access: 8 bytes (D) or 16 (Q).
-func (b *builder) simdWhole(off int64, size int, v uint32, load bool) {
-	b.at3(off)
-	v &= 31
-	q := size == 16
-	if load {
-		b.a.ldrVReg(q, reg(v), t1, t3)
-	} else {
-		b.a.strVReg(q, reg(v), t1, t3)
-	}
-}
-
-// simdLane emits the access of the element at lane (or the D register,
-// when the element is 8 bytes and the lane is the whole register: a D
-// register's lane 0) at [t1, t2 + off].
-func (b *builder) simdLane(off int64, velem uint8, v uint32, lane int64, load bool) {
-	v &= 31
-	if velem == 4 {
-		b.simdWhole(off, 16, v, load)
-		return
-	}
-	b.at3(off)
-	switch velem {
-	case 3: // 8-byte element: D lane (lane 0 or 1 of a Q register)
-		if lane == 0 && !load {
-			// A store reads only lane 0, which is the D register.
-			b.a.strVReg(false, reg(v), t1, t3)
-			return
-		}
-		if lane == 0 {
-			// A load writes lane 0 only: the upper lane is preserved
-			// (kwemu's setElem), so LDR Xt + INS, not LDR D (which
-			// would zero lane 1).
-			b.a.ldrReg(3, t0, t1, t3)
-			b.a.insElem(v, 3, t0, 0)
-			return
-		}
-		if load {
-			b.a.ldrReg(3, t0, t1, t3)
-			b.a.insElem(v, 3, t0, lane)
-		} else {
-			b.a.umovElem(3, t0, v, lane)
-			b.a.strReg(3, t0, t1, t3)
-		}
-	case 2: // 32-bit element
-		if load {
-			b.a.ldrReg(2, t0, t1, t3)
-			b.a.insElem(v, 2, t0, lane)
-		} else {
-			b.a.umovElem(2, t0, v, lane)
-			b.a.strReg(2, t0, t1, t3)
-		}
-	case 1: // 16-bit
-		if load {
-			b.a.ldrReg(1, t0, t1, t3)
-			b.a.insElem(v, 1, t0, lane)
-		} else {
-			b.a.umovElem(1, t0, v, lane)
-			b.a.strReg(1, t0, t1, t3)
-		}
-	case 0: // 8-bit
-		if load {
-			b.a.ldrReg(0, t0, t1, t3)
-			b.a.insElem(v, 0, t0, lane)
-		} else {
-			b.a.umovElem(0, t0, v, lane)
-			b.a.strReg(0, t0, t1, t3)
-		}
-	}
-}
-
-// simdRep emits the LD1R..LD4R access: one element of 1<<velem bytes read
-// and replicated to every lane of v (or, storing, the low element of v).
-// q is the instruction's Q bit: Q = 0 leaves the upper half zero.
-func (b *builder) simdRep(off int64, velem uint8, v uint32, load bool, q bool) {
-	b.at3(off)
-	v &= 31
-	if velem == 4 { // 16-byte elements: the whole register
-		if load {
-			b.a.ldrVReg(true, reg(v), t1, t3)
-		} else {
-			b.a.strVReg(true, reg(v), t1, t3)
-		}
-		return
-	}
-	if load {
-		b.a.ldrReg(uint32(velem), t0, t1, t3)
-		if velem == 3 {
-			// 64-bit element: DUP Vd.2D fills both lanes; Q = 0 keeps
-			// only the low one (kwemu's setVec(Q=0)).
-			b.a.dupGeneral(true, v, 3, t0)
-		} else {
-			b.a.dupGeneral(true, v, uint32(velem), t0)
-		}
-		if !q {
-			b.a.dupD(v)
-		}
-		return
-	}
-	b.a.umovElem(uint32(velem), t0, v, 0)
-	b.a.strReg(uint32(velem), t0, t1, t3)
 }
 
 // tlbCheck emits the TLB check of an access of total bytes at t0 (a
@@ -1053,6 +878,52 @@ func (b *builder) exclusive(i insn) {
 	b.a.patch(done, b.a.pos())
 }
 
+// atomic emits an LSE atomic memory operation (LD<op>, SWP) or CAS as
+// the host's own instruction on the guest's memory, which on one CPU
+// does what kwemu does (lse.zig): the address must be aligned to the
+// access's bytes (else Go runs it, stepExit: kwemu refuses it), every
+// form needs write permission (the TLB's write half), and the exclusive
+// monitor stays as it is. Rs and Rt are read before anything is written,
+// so that Rs = Rt works as kwemu's; 31 is XZR in both.
+func (b *builder) atomic(i insn) {
+	b.addConst(t0, b.load(i.rn, t3), 0)
+	bits, total := i.size, int64(1)<<i.size
+	if i.pair {
+		bits, total = bits+1, total*2
+	}
+	if bits > 0 {
+		b.a.andLowBits(t2, t0, bits)
+		b.a.cbnz(true, t2, 0)
+		k := b.k
+		b.later(func(b *builder) { b.stepExit(k) })
+	}
+	b.tlbCheck(true, total)
+	b.a.insertPageOffset(t1, t0)
+	if i.pair {
+		// CASP of registers in their homes (arm64Takes), as they are.
+		b.a.emit(i.word&^(0x1f<<5) | uint32(t1)<<5)
+		return
+	}
+	operand := func(g uint32, s reg, read bool) reg {
+		switch {
+		case g == 31:
+			return zr
+		case read:
+			return b.load(g, s)
+		}
+		return dest(g, s)
+	}
+	rs := operand(i.rm, t2, true)
+	rt := operand(i.rt, t3, i.cas)
+	b.a.emit(i.word&^(0x1f<<16|0x1f<<5|0x1f) | uint32(rs)<<16 | uint32(t1)<<5 | uint32(rt))
+	switch {
+	case i.cas && i.rm != 31:
+		b.store(i.rm, rs)
+	case !i.cas && i.rt != 31:
+		b.store(i.rt, rt)
+	}
+}
+
 // status sets Ws, an exclusive store's status.
 func (b *builder) status(s uint32, v uint32) {
 	if s == 31 {
@@ -1067,117 +938,6 @@ func (b *builder) status(s uint32, v uint32) {
 func (b *builder) closeMonitor() {
 	b.a.movn(t1, 0)
 	b.a.strImm(3, t1, regS, 8*miscResvAddr)
-}
-
-// atomic emits the LSE read-modify-write atomics (LDADD, LDCLR, LDEOR,
-// LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP) and CAS (the ARMv8.1 LSE
-// atomics): the address, the TLB check of the bytes written (a write
-// check, for the store the atomic makes), then the guest's own
-// instruction on the checked page's host address, in place of the
-// block's step out to kwemu. The guest is aarch64 and so is the host,
-// so the host instruction is the guest's: its operands in home
-// registers (or a scratch loaded from the state), its base t1 (the host
-// address, t0's offset in the checked page added to it). Its acquire
-// and release bits are the guest's, so its ordering is right across the
-// host's threads, which are the guest's CPUs, and against kwemu's
-// atomics (Go's atomics on the same memory).
-//
-// An address not aligned to the access's bytes is Go's (stepExit, CPU.step):
-// the block exits there, and kwemu raises the alignment fault as it
-// would. No operand is carried in the address registers: the operands
-// go through the home registers or the scratch t2, t3, and sp's base
-// is read from the state into t3.
-func (b *builder) atomic(i insn) {
-	k := i.size
-	bytes := int64(1) << k
-	b.addConst(t0, b.load(i.rn, t3), 0)
-	if k > 0 {
-		b.a.andLowBits(t2, t0, k)
-		b.a.cbnz(true, t2, 0)
-		ik := b.k
-		b.later(func(b *builder) { b.stepExit(ik) })
-	}
-	b.tlbCheck(true, bytes)
-	b.a.insertPageOffset(t1, t0)
-	if i.atomicCAS {
-		// CAS Ws, Wt, [Xn]: the old value to Ws (and the compare with
-		// it), Wt stored if they compared equal.
-		s := b.atomicRead(i.rm, t2)
-		t := b.atomicRead(i.rt, t3)
-		b.a.cas(k, i.acquire, i.release, s, t, t1)
-		b.atomicStore(i.rm, s)
-		return
-	}
-	// LDADD Ws, Wt, [Xn] and the other read-modify-write operations
-	// (LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP): the
-	// old value to Wt, Ws the operand applied to the memory.
-	s := b.atomicRead(i.rm, t2)
-	t := b.atomicDest(i.rt, t3)
-	b.a.lse(uint32(i.atomicOpc), k, i.acquire, i.release, s, t, t1)
-	b.atomicStore(i.rt, t)
-}
-
-// ordered emits LDAR (load-acquire) or STLR (store-release), of 1, 2, 4
-// or 8 bytes: the address, the TLB check (a read for LDAR, a write for
-// STLR), and the host's own LDAR or STLR on the checked page's host
-// address (t1, with t0's offset in the page added). The host is arm64,
-// so the instruction is the guest's, with its data register in its home
-// (or a scratch loaded from the state, or stored back), its ordering the
-// guest's across the host's threads (the guest's CPUs). An address not
-// aligned to the bytes is Go's (stepExit, CPU.step): the block exits
-// there, and kwemu raises the alignment fault as it would.
-func (b *builder) ordered(i insn) {
-	k := i.size
-	bytes := int64(1) << k
-	b.addConst(t0, b.load(i.rn, t3), 0)
-	if k > 0 {
-		b.a.andLowBits(t2, t0, k)
-		b.a.cbnz(true, t2, 0)
-		ik := b.k
-		b.later(func(b *builder) { b.stepExit(ik) })
-	}
-	if i.load {
-		b.tlbCheck(false, bytes)
-		b.a.insertPageOffset(t1, t0)
-		t := b.atomicDest(i.rt, t3)
-		b.a.ldar(k, t, t1)
-		b.atomicStore(i.rt, t)
-		return
-	}
-	b.tlbCheck(true, bytes)
-	b.a.insertPageOffset(t1, t0)
-	t := b.atomicRead(i.rt, t3)
-	b.a.stlr(k, t, t1)
-}
-
-// atomicRead gives the host register of guest register g for an atomic
-// reading it: its home, zr for 31, or scratch s loaded from the state.
-func (b *builder) atomicRead(g uint32, s reg) reg {
-	if g == 31 {
-		return zr
-	}
-	if h := home[g]; h != noHome {
-		return h
-	}
-	b.a.ldur(s, regS, slot(g))
-	return s
-}
-
-// atomicDest gives the host register an atomic writes guest register g
-// through: its home, zr for 31, or scratch s (stored by atomicStore).
-func (b *builder) atomicDest(g uint32, s reg) reg {
-	if g == 31 {
-		return zr
-	}
-	return dest(g, s)
-}
-
-// atomicStore writes an atomic's result register back to the state when
-// its guest register has no home.
-func (b *builder) atomicStore(g uint32, r reg) {
-	if g != 31 {
-		b.store(g, r)
-	}
 }
 
 // dcZVA emits DC ZVA: zero the 64 bytes at Xt rounded down to 64.

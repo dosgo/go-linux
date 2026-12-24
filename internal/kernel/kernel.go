@@ -10,7 +10,6 @@ import (
 	"io"
 	"math"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,12 +56,21 @@ type Config struct {
 	// BasicBlockJIT runs the guest's code translated, a basic block at
 	// a time, to host code (package translate, kwrun.go) in place of
 	// kwemu's interpreter; kwemu's own JIT is then off (JIT does not take
-	// effect). It takes effect only where package translate runs: arm64 on
-	// Linux and macOS.
+	// effect). It takes effect only where package translate runs: amd64
+	// and arm64 on Linux and macOS.
 	BasicBlockJIT bool
+	// CodeMemoryBytes is what BasicBlockJIT's translations may use on
+	// each CPU: their code, block records, link slots and tables
+	// (translate.New; 0: translate.DefaultCodeMemory). Past it the oldest
+	// go.
+	CodeMemoryBytes int64
 	// CPUs is how many CPUs the guest has, at most MaxCPUs; 0 is one. The
 	// kernel brings them up itself, after boot.
 	CPUs int
+	// CPULimit is how much of the host's processor time the CPUs may use
+	// together, per time on the clock: 1.5 is one and a half processors'
+	// worth. Zero, or CPUs or more, is no limit (cpulimit.go).
+	CPULimit float64
 }
 
 // ExitKind says how a kernel run ended.
@@ -116,6 +124,9 @@ type Kernel struct {
 	// translators is what the CPUs' translators share with
 	// Config.BasicBlockJIT and several CPUs (nil otherwise).
 	translators *translate.Shared
+
+	// limit is the CPUs' limit of time (nil without one).
+	limit *cpuLimit
 
 	// irqWord is CPU 0's word of pending interrupts, which raiseIRQs sets,
 	// until the memory goes (irqMu).
@@ -227,9 +238,6 @@ func newKernelBase(cfg Config) (*Kernel, uint64, error) {
 	if cfg.Cmdline == "" {
 		cfg.Cmdline = linuxwasm2go.Cmdline
 	}
-	if !strings.Contains(cfg.Cmdline, "kw.isa=") {
-		cfg.Cmdline += " " + translate.GuestISA()
-	}
 	if cfg.RandomizeAddresses {
 		// The base initramfs's /init reads kw.aslr from the command line
 		// and writes kernel.randomize_va_space from it: 2 for 1, else 0.
@@ -254,6 +262,12 @@ func newKernelBase(cfg Config) (*Kernel, uint64, error) {
 	if cfg.BasicBlockJIT && cfg.CPUs > 1 {
 		k.translators = translate.NewShared()
 	}
+	if cfg.CPULimit > 0 && cfg.CPULimit < float64(cfg.CPUs) {
+		if _, err := threadTime(); err != nil {
+			return nil, 0, fmt.Errorf("kernel: a limit of the CPUs' time needs the processor time of a thread: %w", err)
+		}
+		k.limit = newCPULimit(cfg.CPULimit)
+	}
 	k.wasi = newWASI(k)
 	k.cpus[0] = newVCPU(k, 0)
 	k.vsock = newVsockDevice(k)
@@ -274,7 +288,7 @@ func instantiate(k *Kernel, c *vcpu, size uint64) (mod *base.Module, err error) 
 			mod, err = nil, fmt.Errorf("kernel: cannot make the guest's memory: %v", r)
 		}
 	}()
-	return linuxwasm2go.NewWithWASIReserve(k.wasi, env{}, &devices{k: k, c: c}, int(size)), nil
+	return linuxwasm2go.NewWithWASIReserve(c.wasiImports(), env{}, &devices{k: k, c: c}, int(size)), nil
 }
 
 func instantiateFromSnapshot(k *Kernel, c *vcpu, mem []byte, size uint64) (mod *base.Module, err error) {
@@ -283,7 +297,7 @@ func instantiateFromSnapshot(k *Kernel, c *vcpu, mem []byte, size uint64) (mod *
 			mod, err = nil, fmt.Errorf("kernel: cannot adopt the guest's memory: %v", r)
 		}
 	}()
-	return linuxwasm2go.NewFromSnapshot(k.wasi, env{}, &devices{k: k, c: c}, mem, size, nil), nil
+	return linuxwasm2go.NewFromSnapshot(c.wasiImports(), env{}, &devices{k: k, c: c}, mem, size, nil), nil
 }
 
 func unmapKernelMemory(mem []byte) {

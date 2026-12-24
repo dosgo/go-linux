@@ -1,6 +1,8 @@
 // A guest program for the differential test of the translator
 // (TestTranslatedCodeMatchesKwemu): it runs instructions of every kind
-// the translator handles, and some it leaves to kwemu, and writes to
+// the translators handle, some they leave to kwemu, and random integer
+// instructions of every form (random.inc, which gen.go writes), and
+// writes to
 // standard output a record of the registers (dump: x0-x30, sp, NZCV,
 // q0-q31) at checkpoints, followed by its data area. Run on kwemu and
 // translated, the outputs must be the same bytes. The body runs
@@ -14,6 +16,11 @@
 	.equ	rounds, 6
 
 	.text
+	// The optional features kwemu implements (its KW_ISA_*), all enabled.
+	.arch_extension crc
+	.arch_extension aes
+	.arch_extension sha2
+	.arch_extension sha3
 	.globl _start
 
 .macro DUMP
@@ -291,6 +298,15 @@ body:
 	dc	zva, x0
 	ldp	x1, x2, [x19, #320]
 	ldp	x3, x4, [x19, #376]
+	mov	x9, #-1				// an address inside the 64 bytes: rounded down
+	stp	x9, x9, [x19, #256]
+	stp	x9, x9, [x19, #272]
+	stp	x9, x9, [x19, #288]
+	stp	x9, x9, [x19, #304]
+	add	x0, x19, #296
+	dc	zva, x0
+	ldp	x10, x11, [x19, #256]
+	ldp	x12, x13, [x19, #288]
 	// An access across a page boundary (kwemu does it)
 	adr	x5, page2
 	str	x8, [x5, #-4]
@@ -358,6 +374,22 @@ body:
 	mrs	x25, dczid_el0
 	DUMP
 
+	// ---- the system registers kwemu gives EL0 a fixed value of ----
+	mrs	x0, tpidrro_el0
+	mrs	x1, cntfrq_el0
+	mrs	x2, midr_el1
+	mrs	x3, mpidr_el1
+	mrs	x4, revidr_el1
+	mrs	x5, id_aa64pfr0_el1
+	mrs	x6, id_aa64dfr0_el1
+	mrs	x7, id_aa64mmfr0_el1
+	mrs	x8, id_aa64isar1_el1		// kwemu's: JSCVT where enabled
+	mrs	x9, S3_0_C0_C4_4		// ID_AA64ZFR0_EL1
+	mrs	x10, S3_0_C0_C7_2		// ID_AA64MMFR2_EL1
+	mrs	x11, S3_0_C0_C15_7		// the ID space's last
+	mrs	x12, id_aa64isar0_el1		// kwemu's: the features enabled
+	DUMP
+
 	// ---- FPCR and FPSR by MRS and MSR: only the bits kwemu keeps ----
 	mrs	x19, fpcr
 	mrs	x20, fpsr
@@ -380,15 +412,24 @@ body:
 	DUMP
 
 	// ---- exclusive loads and stores of one register, and CLREX ----
+	// A store-exclusive may fail with nothing in the way (an interrupt
+	// between it and its load closes the monitor, in kwemu as in
+	// translated code, at times that differ): those that pass retry, up
+	// to RETRY times (x28 counts), from the same state.
+	.equ	RETRY, 1000
 	adr	x0, data
 	add	x0, x0, #256
 	movz	x1, #0x1122
-	str	x1, [x0]
 	add	x6, x0, #8
+	mov	x28, #RETRY
+1:	str	x1, [x0]
 	ldaxr	x2, [x0]
 	add	x2, x2, #1
 	stlxr	w3, x2, [x0]		// passes: w3 = 0
-	ldxr	w4, [x0]
+	cbz	w3, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	ldxr	w4, [x0]
 	stxr	w5, w1, [x6]		// another address: fails
 	stxr	w7, w1, [x0]		// the monitor closed by the failure: fails
 	ldxrh	w8, [x0]
@@ -396,12 +437,66 @@ body:
 	ldxrb	w10, [x0]
 	clrex
 	stxrb	w11, w10, [x0]		// closed by CLREX: fails
-	ldxr	x12, [x0]
+	mov	x28, #RETRY
+1:	ldxr	x12, [x0]
 	stxr	w13, xzr, [x0]		// passes: stores 0
-	ldr	x14, [x0]
-	ldaxrh	w15, [x6]
+	cbz	w13, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	ldr	x14, [x0]
+	mov	x28, #RETRY
+1:	ldaxrh	w15, [x6]
 	stlxrh	w16, w1, [x6]		// passes
-	ldr	x17, [x6]
+	cbz	w16, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	ldr	x17, [x6]
+	mov	x28, #RETRY
+1:	mov	x20, x0
+	ldxr	x20, [x20]		// Rt = Rn: the monitor keeps the address
+	stxr	w21, x1, [x0]		// passes
+	cbz	w21, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	DUMP
+
+	// ---- ordered loads and stores (LDAR, STLR), every size ----
+	adr	x0, data
+	add	x0, x0, #256
+	movz	x1, #0x99aa
+	movk	x1, #0xbbcc, lsl #16
+	movk	x1, #0xddee, lsl #32
+	movk	x1, #0xff11, lsl #48
+	stlr	x1, [x0]
+	ldar	x2, [x0]
+	ldar	w3, [x0]
+	ldarh	w4, [x0]
+	ldarb	w5, [x0]
+	add	x6, x0, #8
+	stlr	w1, [x6]
+	stlrh	w1, [x6, #0]
+	add	x7, x6, #3
+	stlrb	w1, [x7]		// a byte: any address
+	ldarb	w8, [x7]
+	ldar	x9, [x6]
+	mov	x10, sp
+	sub	sp, sp, #16
+	stlr	x1, [sp]		// sp as the base
+	ldar	x11, [sp]
+	mov	sp, x10
+	mov	x28, #RETRY
+1:	ldxr	x12, [x0]		// an ordered store leaves the monitor open
+	stlr	xzr, [x6]
+	stxr	w13, x1, [x0]		// passes
+	cbz	w13, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	ldar	x14, [x6]
+	// LDAPR, which kwemu runs as LDAR (of every size; no feature)
+	.inst	0xf8bfc00f		// ldapr x15, [x0]
+	.inst	0xb8bfc010		// ldapr w16, [x0]
+	.inst	0x78bfc0d1		// ldaprh w17, [x6]
+	.inst	0x38bfc0f2		// ldaprb w18, [x7]
 	DUMP
 
 	// pairs, and mixed sizes
@@ -409,19 +504,39 @@ body:
 	add	x0, x0, #512
 	movz	x1, #0x3344
 	movk	x1, #0x5566, lsl #48
-	stp	x1, x1, [x0]
+	mov	x28, #RETRY
+1:	stp	x1, x1, [x0]
 	ldxp	x2, x3, [x0]
 	add	x2, x2, #1
 	stxp	w4, x3, x2, [x0]	// passes
-	ldaxp	w5, w6, [x0]
+	cbz	w4, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	mov	x28, #RETRY
+1:	ldaxp	w5, w6, [x0]
 	stlxp	w7, w6, w5, [x0]	// passes: one word
-	ldxr	x8, [x0]
+	cbz	w7, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	mov	x28, #RETRY
+1:	ldxr	x8, [x0]
 	stxp	w9, w1, w8, [x0]	// the same 8 bytes: passes
-	ldxp	w10, w11, [x0]
+	cbz	w9, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	mov	x28, #RETRY
+1:	ldxp	w10, w11, [x0]
 	stxr	w12, x1, [x0]		// the same 8 bytes: passes
-	ldxp	x13, x14, [x0]
+	cbz	w12, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	mov	x28, #RETRY
+1:	ldxp	x13, x14, [x0]
 	stxp	w15, w1, w1, [x0, #0]	// 16 bytes: passes
-	ldxr	w16, [x0]
+	cbz	w15, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	ldxr	w16, [x0]
 	stxp	w17, w1, w1, [x0]	// another size: fails
 	ldxp	x19, x19, [x0]		// Rt = Rt2: Rt2 wins
 	ldp	x20, x21, [x0]
@@ -430,12 +545,20 @@ body:
 	mov	x6, sp
 	sub	sp, sp, #32
 	stp	x1, x1, [sp]
-	ldxr	x1, [sp]
+	mov	x28, #RETRY
+1:	ldxr	x1, [sp]
 	add	x1, x1, #2
 	stxr	w2, x1, [sp]
-	ldaxp	x3, x4, [sp]
+	cbz	w2, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	mov	x28, #RETRY
+1:	ldaxp	x3, x4, [sp]
 	stlxp	w5, x4, x3, [sp]
-	ldp	x7, x8, [sp]
+	cbz	w5, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	ldp	x7, x8, [sp]
 	mov	sp, x6
 	DUMP
 
@@ -477,6 +600,282 @@ body:
 	mov	x3, x0
 	DUMP
 
+	// ---- LSE atomics: translated on a host with LSE ----
+	.arch_extension lse
+	adr	x0, data
+	add	x0, x0, #1024
+	movz	x1, #0x1234
+	movk	x1, #0x8000, lsl #48
+	str	x1, [x0]
+	str	x1, [x0, #8]
+	mov	x2, #5
+	ldadd	x2, x3, [x0]		// x3 = the old value
+	ldaddal	x2, x4, [x0]
+	ldclr	x2, x5, [x0]
+	ldeor	x1, x6, [x0]
+	ldset	x2, x7, [x0]
+	mov	x8, #-1
+	ldsmax	x8, x9, [x0]
+	ldsmin	x8, x10, [x0]
+	ldumax	x2, x11, [x0]
+	ldumin	x8, x12, [x0]
+	swpl	x1, x13, [x0]
+	stadd	x2, [x0]		// Rt = XZR
+	add	x6, x0, #8
+	ldaddb	w2, w14, [x6]
+	ldaddh	w8, w15, [x6]
+	ldsmaxh	w2, w16, [x6]
+	lduminb	w8, w17, [x6]
+	ldeoral	w1, w19, [x6]
+	mov	x24, #7
+	ldadd	x24, x25, [x0]		// registers that live in the state
+	swp	x26, x26, [x0]		// Rs = Rt
+	ldr	x27, [x0]
+	cas	x27, x24, [x0]		// passes: [x0] = 7, x27 = the old value
+	cas	x3, x20, [x0]		// fails: x3 = 7
+	ldr	x21, [x0]
+	casb	w21, w2, [x6]		// another byte: fails
+	ldrb	w22, [x6]
+	casalh	w22, w8, [x6]		// passes
+	ldr	x23, [x6]
+	mov	x10, sp
+	sub	sp, sp, #16
+	str	x1, [sp]
+	ldadd	x2, x9, [sp]		// sp as the base
+	ldr	x11, [sp]
+	mov	sp, x10
+	ldar	x12, [x0]
+	ldarb	w13, [x6]
+	mov	x28, #RETRY
+1:	str	x12, [x0]
+	// An atomic store of the same value leaves the monitor open. (One
+	// that changes it is IMPLEMENTATION DEFINED: kwemu's store-exclusive
+	// compares what its load-exclusive read, translated code's only the
+	// address, and both are the architecture's.)
+	ldxr	x14, [x0]
+	stadd	xzr, [x0]
+	stxr	w15, x1, [x0]		// passes
+	cbz	w15, 2f
+	subs	x28, x28, #1
+	b.ne	1b
+2:	ldr	x16, [x0]
+	DUMP
+
+	// ---- CASP: X and W pairs, in homes or not, x30 with XZR ----
+	adr	x0, data
+	add	x0, x0, #1536
+	movz	x2, #0x11
+	movz	x3, #0x22
+	stp	x2, x3, [x0]
+	stp	x2, x3, [x0, #16]
+	movz	x4, #0x33
+	movz	x5, #0x44
+	casp	x2, x3, x4, x5, [x0]		// passes: x2, x3 = 0x11, 0x22
+	ldp	x6, x7, [x0]
+	casp	x2, x3, x4, x5, [x0]		// fails: x2, x3 = 0x33, 0x44
+	mov	x16, x4
+	mov	x17, x5
+	movz	x24, #0x55
+	movz	x25, #0x66
+	caspal	x16, x17, x24, x25, [x0]	// passes, of registers in the state
+	ldp	x8, x9, [x0]
+	add	x10, x0, #16
+	movz	w12, #0x77
+	movz	w13, #0x88
+	movz	x14, #0x11
+	movk	x14, #0xffff, lsl #48		// bits a W compare ignores
+	movz	x15, #0x8000, lsl #32		// low word 0: the 0x11 doubleword's upper half
+	caspa	w14, w15, w12, w13, [x10]	// passes: the low two words
+	ldr	x11, [x10]
+	mov	x30, #0x55
+	casp	x30, xzr, x2, x3, [x0]		// fails (0x66 is no 0): x30 = 0x55
+	mov	x19, x30
+	mov	x21, sp
+	sub	sp, sp, #16
+	stp	x6, x7, [sp]
+	caspl	x6, x7, x4, x5, [sp]		// sp as the base: passes
+	ldp	x22, x23, [sp]
+	mov	sp, x21
+	DUMP
+
+	// ---- FJCVTZS (JSCVT): kwemu's own cases, under FPCR 0 and FZ ----
+	// Each case's result in the low word of x0-x15, its NZCV (from N, C,
+	// V set before) shifted to bits 32-35, its FPSR (from DZC) to 40 on.
+.macro JS d, k
+	ldr	d31, [x23, #8*\k]
+	msr	nzcv, x26
+	msr	fpsr, x27
+	.inst	0x1e7e03e0 + \d		// fjcvtzs w\d, d31
+	mrs	x24, nzcv
+	mrs	x25, fpsr
+	orr	x\d, x\d, x24, lsl #4
+	orr	x\d, x\d, x25, lsl #40
+.endm
+.macro JSALL
+	JS	0, 0
+	JS	1, 1
+	JS	2, 2
+	JS	3, 3
+	JS	4, 4
+	JS	5, 5
+	JS	6, 6
+	JS	7, 7
+	JS	8, 8
+	JS	9, 9
+	JS	10, 10
+	JS	11, 11
+	JS	12, 12
+	JS	13, 13
+	JS	14, 14
+	JS	15, 15
+.endm
+	adr	x23, jsvals
+	movz	x26, #0xb000, lsl #16		// N, C, V
+	mov	x27, #2				// DZC
+	msr	fpcr, xzr
+	JSALL
+	DUMP
+	movz	x20, #0x100, lsl #16		// FZ
+	msr	fpcr, x20
+	JSALL
+	.inst	0x1e7e03ff			// fjcvtzs wzr, d31: NZCV and FPSR only
+	mrs	x16, nzcv
+	mrs	x17, fpsr
+	msr	fpcr, xzr
+	msr	fpsr, xzr
+	DUMP
+
+	// ---- SDOT, UDOT (DOTPROD): bytes at their edges, accumulators at
+	// the wrap, vector and by element (Vm past v15) ----
+	.arch_extension dotprod
+	adr	x0, data
+	add	x0, x0, #2048
+	movi	v0.16b, #0x80
+	movi	v1.16b, #0xff
+	movz	x1, #0x7f81
+	movk	x1, #0x01fe, lsl #16
+	movk	x1, #0x80ff, lsl #32
+	movk	x1, #0x407f, lsl #48
+	fmov	d2, x1
+	fmov	v2.d[1], x1
+	movz	x2, #0xffff, lsl #16		// 0xffff0000
+	movz	x3, #0x8000, lsl #16		// 0x80000000
+	mov	x4, #0x7fffffff
+	mov	x5, #-1
+	stp	w4, w5, [x0]
+	stp	w3, w2, [x0, #8]
+	ldr	q3, [x0]			// the accumulators
+	mov	v20.16b, v3.16b
+	sdot	v20.4s, v0.16b, v0.16b
+	mov	v21.16b, v3.16b
+	udot	v21.2s, v1.8b, v1.8b		// the upper half cleared
+	mov	v22.16b, v3.16b
+	sdot	v22.4s, v2.16b, v1.16b
+	mov	v23.16b, v3.16b
+	udot	v23.4s, v2.16b, v0.16b
+	mov	v31.16b, v2.16b
+	mov	v24.16b, v3.16b
+	sdot	v24.4s, v1.16b, v31.4b[3]
+	mov	v25.16b, v3.16b
+	udot	v25.2s, v2.8b, v31.4b[1]
+	mov	v17.16b, v0.16b
+	mov	v26.16b, v3.16b
+	sdot	v26.4s, v2.16b, v17.4b[0]
+	mov	v27.16b, v3.16b
+	udot	v27.4s, v27.16b, v2.4b[2]	// Vd as an operand
+	DUMP
+
+	// ---- SIMD&FP loads and stores of every size and mode ----
+	adr	x0, data
+	add	x0, x0, #1536
+	movi	v0.16b, #0xff
+	movz	x1, #0xcdef
+	movk	x1, #0x89ab, lsl #16
+	movk	x1, #0x4567, lsl #32
+	movk	x1, #0x0123, lsl #48
+	movz	x2, #0x1100
+	movk	x2, #0x3322, lsl #16
+	movk	x2, #0x5544, lsl #32
+	movk	x2, #0x7766, lsl #48
+	stp	x1, x2, [x0]
+	stp	x2, x1, [x0, #16]
+	ldr	q1, [x0]
+	ldr	d2, [x0, #8]
+	ldr	s3, [x0, #4]
+	ldr	h4, [x0, #2]
+	ldr	b5, [x0, #3]
+	mov	v6.16b, v0.16b
+	ldur	d6, [x0, #3]			// the upper half of v6 cleared
+	mov	x3, #2
+	ldr	s7, [x0, x3, lsl #2]
+	lsl	x11, x3, #3
+	ldr	q8, [x0, x11]			// 16 bytes at 16
+	ldp	q9, q10, [x0]
+	ldp	d11, d12, [x0, #8]
+	ldp	s13, s14, [x0, #4]
+	mov	x4, x0
+	ldr	q15, [x4, #16]!
+	ldr	d16, [x4], #-8
+	ldr	q17, litq
+	str	q1, [x0, #64]
+	str	d2, [x0, #80]
+	str	s3, [x0, #88]
+	str	h4, [x0, #92]
+	str	b5, [x0, #94]
+	stp	q9, q10, [x0, #96]
+	stp	d11, d12, [x0, #128]
+	stp	s13, s14, [x0, #144]
+	str	q15, [x4, #200]!
+	str	d16, [x4], #8
+	ldp	x5, x6, [x0, #64]
+	ldp	x7, x8, [x0, #96]
+	ldr	x9, [x0, #144]
+	sub	x10, x4, x0
+	DUMP
+
+	// ---- SIMD&FP moves, immediates, logic and selects ----
+	movz	x1, #0xbff8, lsl #48		// -1.5
+	movz	x2, #0x1234
+	movk	x2, #0x8765, lsl #16
+	fmov	d0, x1
+	fneg	d1, d0
+	fabs	d2, d0
+	fmov	s3, w2
+	fneg	s4, s3
+	fabs	s5, s3
+	fmov	d6, d0
+	dup	v7.16b, w2
+	dup	v8.8h, w2
+	dup	v9.4s, w2
+	dup	v10.2d, x1
+	dup	v11.8b, w2
+	movi	v12.4s, #0xab, lsl #8
+	movi	v13.8h, #0xcd, lsl #8
+	movi	v14.2d, #0xff00ff0000ff00ff
+	movi	v15.4s, #0x12, msl #16
+	mvni	v29.4s, #0x9a, msl #8
+	mvni	v16.4s, #0x34, lsl #24
+	mvni	v17.4h, #0x56
+	mov	v18.16b, v7.16b
+	orr	v18.4s, #0x80, lsl #16
+	mov	v19.16b, v7.16b
+	bic	v19.8h, #0x12
+	fmov	v20.4s, #-0.5
+	fmov	v21.2d, #3.0
+	movi	d22, #0xff00ff00ff00ff00
+	mov	v23.16b, v14.16b
+	fmov	v23.d[1], x1
+	fmov	x24, v10.d[1]
+	cmp	x2, #0
+	fcsel	d25, d0, d1, lt
+	fcsel	s26, s3, s4, ge
+	eor	v27.8b, v7.8b, v14.8b
+	orn	v28.16b, v8.16b, v13.16b
+	DUMP
+
+	// ---- random integer instructions (random.inc, from gen.go) ----
+	.include "random.inc"
+
 	// ---- the next round ----
 	adr	x0, round
 	ldr	x1, [x0]
@@ -514,6 +913,24 @@ movz42:	movz	x0, #42
 movz43:	movz	x0, #43
 	.balign 16
 litq:	.quad	0x0123456789abcdef, 0xfedcba9876543210
+	// FJCVTZS's operands: kwemu's own cases (src/a64/fp.zig)
+jsvals:
+	.quad	0x0
+	.quad	0x8000000000000000
+	.quad	0x41dfffffffc00000
+	.quad	0xc1e0000000000000
+	.quad	0xc1e0000000180000
+	.quad	0x41f0000000180000
+	.quad	0xc1f0000000100000
+	.quad	0x43e0000000000000
+	.quad	0xc3e0000000000000
+	.quad	0x4530000000000000
+	.quad	0x4520000000000001
+	.quad	0x7fefffffffffffff
+	.quad	0x7ff0000000000000
+	.quad	0x7ff0000000000001
+	.quad	0x7ff8000000000001
+	.quad	0x1
 lit:	.quad	0x8899aabbccddeeff
 
 // dump: append x0-x30, sp (as the caller had it), NZCV and q0-q31 to
@@ -572,4 +989,4 @@ round:	.quad	0
 	.balign 4096
 data:	.skip	4096
 page2:	.skip	4096
-out:	.skip	131072
+out:	// the records: gen.go gives the segment outBytes of memory past the file

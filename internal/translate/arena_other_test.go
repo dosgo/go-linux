@@ -1,5 +1,5 @@
-//go:build !(arm64 && ((darwin && !ios) || linux))
+//go:build !((arm64 || amd64) && ((darwin && !ios) || linux))
 
 package translate
 
-func (a *arena) fill() {}
+func (c *CPU) evictFirstNext() {}
