@@ -1,4 +1,4 @@
-//go:build ((darwin && !ios) || linux || android) && arm64
+//go:build ((darwin && !ios) || linux) && arm64
 
 package jit
 

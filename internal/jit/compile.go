@@ -1226,8 +1226,7 @@ func (c *compiler) memory(in Inst) {
 		val = c.popValue(true)
 	}
 	off := in.Imm
-	atomicLoad := in.Op == opI32AtomicLoad
-	if a := c.stack[len(c.stack)-1]; !atomicLoad && a.kind == kLocal && a.n < NumParams && c.base[a.n] != noReg &&
+	if a := c.stack[len(c.stack)-1]; a.kind == kLocal && a.n < NumParams && c.base[a.n] != noReg &&
 		size <= c.window && off <= c.window-size {
 		// Through a parameter base, tested on entry.
 		c.pop()
@@ -1251,7 +1250,7 @@ func (c *compiler) memory(in Inst) {
 		}
 		return
 	}
-	if k := c.offsetOf(c.stack[len(c.stack)-1]); !atomicLoad && k.ok && size <= c.window && off <= c.window-size && k.mask <= c.window-size-off {
+	if k := c.offsetOf(c.stack[len(c.stack)-1]); k.ok && size <= c.window && off <= c.window-size && k.mask <= c.window-size-off {
 		// An offset of a parameter base: the base's register plus the
 		// index, masked again, so that the access stays within the
 		// base's tested reach.
@@ -1300,14 +1299,6 @@ func (c *compiler) memory(in Inst) {
 		off = 0
 	}
 	addr := c.popValue(false)
-	if atomicLoad {
-		mask, _ := logicalImm(3, true)
-		c.emit(rri(encANDSi, true, xzr, addr.r, mask))
-		c.bcond(condNE, c.traps[statusTrapOutOfBounds])
-		// An aligned AArch64 word load is single-copy atomic. Full
-		// barriers give the WebAssembly load its ordering semantics.
-		c.emit(encDMBISH)
-	}
 	var t0 reg
 	if load {
 		t0 = c.dest(t)
@@ -1342,9 +1333,6 @@ func (c *compiler) memory(in Inst) {
 		c.bind(back)
 		c.slow = append(c.slow, slowAccess{at: slow, back: back, addr: addr.r, offset: off, size: size, enc: enc, t: t0})
 	}
-	if atomicLoad {
-		c.emit(encDMBISH)
-	}
 	c.done(addr)
 	if !load {
 		c.done(val)
@@ -1354,7 +1342,7 @@ func (c *compiler) memory(in Inst) {
 // accessEnc is the register-offset load or store instruction of op.
 func accessEnc(op byte) uint32 {
 	switch op {
-	case opI32Load, opI32AtomicLoad, opI64Load32U:
+	case opI32Load, opI64Load32U:
 		return encLDRWr
 	case opI64Load:
 		return encLDRXr

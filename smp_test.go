@@ -22,7 +22,7 @@ func TestSMPExecReportsTwoCPUsAndRunsConcurrentCommands(t *testing.T) {
 }
 
 func testConcurrentSMPCommands(t *testing.T, cpus int) {
-	vm := boot(t, linux.Config{CPU: linux.CPUConfig{Count: cpus, JIT: linux.RegionJIT}})
+	vm := boot(t, linux.Config{CPU: linux.CPUConfig{Count: cpus, JIT: linux.BasicBlockJIT}})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	result, err := vm.Exec(ctx, "cat", "/sys/devices/system/cpu/online")

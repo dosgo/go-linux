@@ -92,16 +92,16 @@ func TestParseRefuses(t *testing.T) {
 		"function of the second type": module(section(sectionType, 2, 0x60, 4, 0x7e, 0x7e, 0x7e, 0x7e, 1, 0x7e, 0x60, 3, 0x7e, 0x7e, 0x7e, 1, 0x7e), importOK, section(sectionFunction, 1, 1), exportOK, codeOf(nil, opI64Const, 0, opEnd)),
 		"type out of range":           module(typesOK, importOK, section(sectionFunction, 1, 1), exportOK, codeOf(nil, opI64Const, 0, opEnd)),
 
-		"no import":                     module(typesOK, section(sectionImport, 0), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"two imports":                   module(typesOK, section(sectionImport, append([]byte{2}, append(importOK[2:], importOK[3:]...)...)...), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"other module":                  module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'x', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, limitsMemory64, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"table import":                  module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 5, 't', 'a', 'b', 'l', 'e', 1, 0x70, 0, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"function import":               module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', 0, 0), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"32-bit memory":                 module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, 0, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"memory maximum":                module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, 5, 1, 2), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"shared memory without maximum": module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, 6, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"memory too small":              module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, limitsMemory64, 2), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
-		"bad UTF-8 name":                module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 0xff, 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, limitsMemory64, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"no import":        module(typesOK, section(sectionImport, 0), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"two imports":      module(typesOK, section(sectionImport, append([]byte{2}, append(importOK[2:], importOK[3:]...)...)...), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"other module":     module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'x', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, limitsMemory64, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"table import":     module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 5, 't', 'a', 'b', 'l', 'e', 1, 0x70, 0, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"function import":  module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', 0, 0), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"32-bit memory":    module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, 0, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"memory maximum":   module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, 5, 1, 2), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"shared memory":    module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, 7, 1, 2), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"memory too small": module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, limitsMemory64, 2), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
+		"bad UTF-8 name":   module(typesOK, section(sectionImport, 1, 3, 'e', 'n', 0xff, 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, limitsMemory64, 1), functionOK, exportOK, codeOf(nil, opI64Const, 0, opEnd)),
 
 		"two functions":   module(typesOK, importOK, section(sectionFunction, 2, 0, 0), exportOK, codeOf(nil, opI64Const, 0, opEnd)),
 		"other export":    module(typesOK, importOK, functionOK, section(sectionExport, 1, 1, 'g', exportKindFunc, 0), codeOf(nil, opI64Const, 0, opEnd)),
@@ -263,38 +263,4 @@ func TestMutatedModules(t *testing.T) {
 		}
 	}
 	t.Logf("%d mutants accepted, %d refused", accepted, refused)
-}
-
-func TestSharedIRQLoad(t *testing.T) {
-	const size = 65536
-	shared := section(sectionImport, 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', importKindMemory, limitsSharedMemory64, 1, 2)
-	body := codeOf(nil, opLocalGet, 2, opI32AtomicLoad, 0x10, 2, 0, opI64ExtendI32U, opEnd)
-	f, err := Parse(module(typesOK, shared, functionOK, exportOK, body), size)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := Compile(f, size)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Parse(module(typesOK, importOK, functionOK, exportOK, body), size); err == nil {
-		t.Fatal("accepted an atomic load on unshared memory")
-	}
-	requireNative(t)
-	code, err := Load(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer code.Free()
-	mem := make([]byte, size)
-	mem[size-4] = 41
-	frame := new(Frame)
-	if got, err := code.Call(frame, mem, [NumParams]int64{2: size - 4}, nil); err != nil || got != 41 {
-		t.Fatalf("load at end of memory: %d, %v", got, err)
-	}
-	for _, address := range []int64{1, size} {
-		if _, err := code.Call(frame, mem, [NumParams]int64{2: address}, nil); !errors.Is(err, TrapOutOfBounds) {
-			t.Fatalf("load at %d: %v", address, err)
-		}
-	}
 }

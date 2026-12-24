@@ -288,14 +288,13 @@ func ldstSlot(enc uint32, t, n reg, slot int) uint32 {
 
 // Branches; offsets are filled in by the label fixups.
 const (
-	encB      = 0x14000000
-	encBcond  = 0x54000000
-	encCBZ    = 0x34000000
-	encCBNZ   = 0x35000000
-	encBR     = 0xd61f0000
-	encRET    = 0xd65f03c0
-	encDMBISH = 0xd5033bbf
-	encADR    = 0x10000000
+	encB     = 0x14000000
+	encBcond = 0x54000000
+	encCBZ   = 0x34000000
+	encCBNZ  = 0x35000000
+	encBR    = 0xd61f0000
+	encRET   = 0xd65f03c0
+	encADR   = 0x10000000
 )
 
 func bcond(c cond) uint32          { return encBcond | uint32(c) }
