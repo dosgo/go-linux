@@ -611,7 +611,8 @@ func (v *verifier) targets(i int, buf []int) ([]int, error) {
 			}
 			return append(buf, t), in(t)
 		case stubPageCache, stubPageCache + 1, stubPageCache + 2, stubPageCache + 3, stubPageCache + 4, stubPageCache + 5,
-			stubPageCache + 6, stubPageCache + 7, stubPageCache + 8, stubPageCache + 9, stubPageCache + 10, stubPageCache + 11:
+			stubPageCache + 6, stubPageCache + 7, stubPageCache + 8, stubPageCache + 9, stubPageCache + 10, stubPageCache + 11,
+			stubPageCache + 12, stubPageCache + 13:
 			// Returns to where x17 points (the ADR right before it), or
 			// exits as a TLB miss there.
 			t, ok := v.adrTarget(i-1, t1)
@@ -740,7 +741,8 @@ func (v *verifier) step(i int, r regs) ([]edge, error) {
 			r.fp = fpGuests
 			return all(r), nil
 		case stubPageCache, stubPageCache + 1, stubPageCache + 2, stubPageCache + 3, stubPageCache + 4, stubPageCache + 5,
-			stubPageCache + 6, stubPageCache + 7, stubPageCache + 8, stubPageCache + 9, stubPageCache + 10, stubPageCache + 11:
+			stubPageCache + 6, stubPageCache + 7, stubPageCache + 8, stubPageCache + 9, stubPageCache + 10, stubPageCache + 11,
+			stubPageCache + 12, stubPageCache + 13:
 			// It checks the TLB for an access of its bytes at t0 (a store
 			// for the odd ones), fills page cache t3 and returns to x17
 			// (the ADR right before, an access's site) with x17 t0's page,
@@ -1227,7 +1229,7 @@ var (
 func init() {
 	for _, f := range []uint64{pageCacheValid, pageCacheValid | pageCacheWritable} {
 		wPCKey[word(func(a *asm) { a.orrImm(t2, t0, f) })] = f
-		for n := uint64(1); n <= 32; n *= 2 {
+		for n := uint64(1); n <= 64; n *= 2 {
 			wPCMask[word(func(a *asm) { a.andImm(t3, t3, ^uint64(0xfff)|f|(n-1)) })] = [2]uint64{f, n}
 		}
 	}

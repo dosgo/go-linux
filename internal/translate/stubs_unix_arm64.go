@@ -254,7 +254,7 @@ func stubCode() (words []uint32, entry int, offs [numStubs]int) {
 	// page address with pageCacheValid, and pageCacheWritable for a
 	// store) and it goes on at x17 with x17 the page; on a miss, it exits
 	// as a TLB miss there. Uses x24 and x27; leaves the flags alone.
-	for n := 0; n < 6; n++ {
+	for n := 0; n < 7; n++ {
 		for _, write := range []bool{false, true} {
 			total := int64(1) << n
 			offs[stubPageCacheOf(write, total)] = a.pos()

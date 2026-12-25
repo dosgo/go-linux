@@ -59,11 +59,11 @@ const (
 	// and the offset in it) of rax:r10 with r9:r11; rax:rdx take what the
 	// memory held.
 	stubCAS16
-	// stubPageCache: the first of 12 (stubPageCacheOf), x16 = an access's
+	// stubPageCache: the first of 14 (stubPageCacheOf), x16 = an access's
 	// address, x17 = its site, where it goes on with x17 its page, x27
 	// = its page cache: the TLB check, and the cache filled.
 	stubPageCache
-	numStubs = stubPageCache + 12
+	numStubs = stubPageCache + 14
 )
 
 type stubRef struct {
@@ -828,7 +828,7 @@ func (b *builder) pageCache(s int, write bool, total int64) {
 }
 
 // stubPageCacheOf is the stub that fills a page cache for an access of
-// total bytes (a power of two up to 32), a store if write.
+// total bytes (a power of two up to 64), a store if write.
 func stubPageCacheOf(write bool, total int64) int {
 	s := stubPageCache + 2*mathbits.TrailingZeros64(uint64(total))
 	if write {
