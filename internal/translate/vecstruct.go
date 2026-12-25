@@ -109,7 +109,29 @@ func (b *builder) vecStruct(i insn) {
 	s, _ := decodeVecStruct(i.word)
 	base := b.load(s.rn, t3)
 	b.addConst(t0, base, 0)
-	b.tlbCheck(!s.load, s.bytes())
+	total := s.bytes()
+	if slot := pageCacheSlot[s.rn]; slot >= 0 && total&(total-1) == 0 && total <= 64 {
+		// A vector load or store through a cached base: the page cache
+		// checks the whole access (aligned to total, so it stays in one
+		// page) in fewer instructions than the TLB lookup. An unaligned
+		// address takes the TLB check directly, without the extra stub
+		// round trip a page-cache miss would cost.
+		if total > 1 {
+			b.a.andImm(t3, t0, uint64(total-1))
+			b.a.cbnz(true, t3, 0) // to the TLB check below
+			unaligned := b.a.pos() - 1
+			b.pageCache(int(slot), !s.load, total)
+			jump := b.a.pos()
+			b.a.b(0)
+			b.a.patch(unaligned, b.a.pos())
+			b.tlbCheck(!s.load, total)
+			b.a.patch(jump, b.a.pos())
+		} else {
+			b.pageCache(int(slot), !s.load, total)
+		}
+	} else {
+		b.tlbCheck(!s.load, total)
+	}
 	b.a.insertPageOffset(t1, t0)
 	b.a.emit(hostForm(i.word, uint32(t1)))
 	if s.post {
