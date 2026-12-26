@@ -340,9 +340,23 @@ type OCIImage interface {
 	Config() ImageConfig
 }
 
+// Architecture is a processor programs are for, as OCI images name it.
+type Architecture string
+
+// The architectures whose programs a machine runs.
+const (
+	// ARM64 is 64-bit ARM.
+	ARM64 Architecture = "arm64"
+	// AMD64 is x86-64.
+	AMD64 Architecture = "amd64"
+)
+
 // ImageConfig is what an OCI image says about the programs run
 // from it.
 type ImageConfig struct {
+	// Architecture is the processor the image's programs are for:
+	// ARM64 or AMD64.
+	Architecture Architecture
 	// Entrypoint and Cmd are the image's own program: the program and
 	// its first arguments, and the arguments it gets when none are
 	// given.

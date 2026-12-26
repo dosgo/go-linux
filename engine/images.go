@@ -22,6 +22,21 @@ func reference(name, tag string) string {
 	return name + ":" + tag
 }
 
+// platformOf is the platform a client asks for as oci.Options has it.
+// Clients may leave out the system ("arm64"), call the processor by its
+// other name ("linux/aarch64") and name its variant ("linux/arm64/v8"),
+// which is dropped where a machine's processor is one. Any other platform
+// is returned as it is, for oci to refuse.
+func platformOf(asked string) oci.Platform {
+	switch strings.TrimPrefix(asked, "linux/") {
+	case "arm64", "arm64/v8", "aarch64", "aarch64/v8":
+		return oci.LinuxARM64
+	case "amd64", "amd64/v1", "amd64/v2", "amd64/v3", "x86_64", "x86-64":
+		return oci.LinuxAMD64
+	}
+	return oci.Platform(asked)
+}
+
 // imagePull pulls an image, and tells of it as docker does: a line of
 // JSON for each step, a failure as a line too, since the answer has
 // begun by then.
@@ -31,8 +46,6 @@ func (s *Server) imagePull(w http.ResponseWriter, r *http.Request) error {
 	if query.Get("fromImage") == "" {
 		return badRequest("only pulling an image is served (fromImage)")
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
 	lines := json.NewEncoder(w)
 	say := func(line map[string]any) {
 		lines.Encode(line) //nolint:errcheck // the response has begun: a write that fails has no client left to tell
@@ -40,14 +53,24 @@ func (s *Server) imagePull(w http.ResponseWriter, r *http.Request) error {
 			f.Flush()
 		}
 	}
-	say(map[string]any{"status": "Pulling " + ref + " (linux/arm64)"})
+	opts := s.opts.Images
+	if platform := platformOf(query.Get("platform")); platform != "" {
+		opts.Platform = platform
+	}
+	pulling := "Pulling " + ref
+	if opts.Platform != "" {
+		pulling += " (" + string(opts.Platform) + ")"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	say(map[string]any{"status": pulling})
 	// As docker's, the status tells whether the pull brought an image the
 	// reference did not name before.
 	before, err := cachedID(s.opts.Images, ref)
 	var after string
 	if err == nil {
 		var image *oci.Image
-		if image, err = oci.Pull(r.Context(), ref, s.opts.Images); err == nil {
+		if image, err = oci.Pull(r.Context(), ref, opts); err == nil {
 			err = image.Close()
 		}
 	}
@@ -156,7 +179,7 @@ func (s *Server) imageInspect(w http.ResponseWriter, r *http.Request) error {
 	return reply(w, http.StatusOK, map[string]any{
 		"Id": imageID(cached.ID), "RepoTags": repoTags(cached.References), "RepoDigests": []string{},
 		"Created": cached.Converted.UTC().Format("2006-01-02T15:04:05.000000000Z"), "Size": size,
-		"Architecture": "arm64", "Os": "linux", "Config": imageConfig(config),
+		"Architecture": config.Architecture, "Os": "linux", "Config": imageConfig(config),
 		"RootFS": map[string]any{"Type": "layers", "Layers": []string{}},
 	})
 }
