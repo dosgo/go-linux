@@ -572,6 +572,7 @@ func (b *xbuilder) insn(i insn, rest []insn) bool {
 
 var amd64ISA = isa{
 	unit:             1,
+	coldRuns:         4,
 	translateUpTo:    x86TranslateUpTo,
 	translateMetered: x86TranslateMetered,
 	takes:            x86Translatable,

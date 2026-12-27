@@ -131,7 +131,11 @@ func (t *translation) copyCode() {
 // isa is a host instruction set's translator: arm64ISA or amd64ISA
 // (host, by the build).
 type isa struct {
-	unit             int // bytes of a position in a translation
+	unit int // bytes of a position in a translation
+	// coldRuns is the run at which a block is translated (block.cold). Much
+	// code runs once or twice, so the more a translation costs, the later:
+	// measured on programs that start and end.
+	coldRuns         int
 	translateUpTo    func(pc uint64, insns []uint32, features uint64, cpus bool, start func(pc uint64) bool) translation
 	translateMetered func(pc uint64, insns []uint32, features uint64, cpus bool) translation
 	// takes says whether the translator takes instruction i on this host.
@@ -161,6 +165,7 @@ type flagsWord struct {
 
 var arm64ISA = isa{
 	unit:             4,
+	coldRuns:         1,
 	translateUpTo:    translateUpTo,
 	translateMetered: translateMetered,
 	takes:            arm64Takes,
@@ -176,6 +181,11 @@ var arm64ISA = isa{
 	},
 }
 
+// TranslateFirstRuns has every block translated as it is first run, whatever
+// the host. It is for tests that compare translated code with kwemu, most of
+// whose code runs once; it is to be called before any CPU runs.
+func TranslateFirstRuns() { host.coldRuns = 1 }
+
 // linkRef is an exit to a pc other than the block's own start (that is
 // loopBack), through a link slot (state.links): the MOVZ and MOVK at word
 // at take the slot's index when the block is placed. Its code:
@@ -187,12 +197,11 @@ var arm64ISA = isa{
 //
 // A slot holds the address of its pc's translation once linked, of the
 // unlinked stub before. A link to the block's own page is never undone:
-// the blocks of one virtual page translated from one linear page are
-// checked, made valid again, and dropped together (cpu.go: lookup,
-// dropPage, dropVPage), so a block that runs has live targets. A link to
-// another page is undone (CPU.unlinkPages) wherever that page's blocks
-// may be stale: its mapping flushed (FlushAll, FlushRange) or a block of
-// it dropped (forget). An arena reset drops the slots with the code.
+// the blocks of one version of a virtual page (versions.go) run, and are
+// dropped, together, so a block that runs has live targets. A link to
+// another page is undone (CPU.unlinkPages) wherever that page may hold
+// another version: its mapping flushed (FlushAll, FlushRange) or its code
+// changed (dropPage). An arena reset drops the slots with the code.
 type linkRef struct {
 	at int
 	pc uint64
