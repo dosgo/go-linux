@@ -143,6 +143,20 @@ type isa struct {
 	verify func(pc uint64, t translation, lo, hi int, metered bool) error
 	// patchLink writes link index x into the link at position at.
 	patchLink func(t *translation, at int, x uint32)
+	// flags is the guest's NZCV (in bits 28-31) as this host's code has it
+	// in the state (miscNZCV), and nzcv NZCV of that.
+	flags func(nzcv uint64) uint64
+	nzcv  func(flags uint64) uint64
+	// word says where the flags are in what sysFlags reads and writes.
+	word flagsWord
+}
+
+// flagsWord is the form a host has flags in as a word: the bits of Z, C
+// and V. C's holds x86's CF instead with cf, which for an x86 guest's code
+// is C's inverse (guestx86_lower.go).
+type flagsWord struct {
+	z, c, v uint32
+	cf      bool
 }
 
 var arm64ISA = isa{
@@ -152,6 +166,9 @@ var arm64ISA = isa{
 	takes:            arm64Takes,
 	build:            build,
 	verify:           verifyIn,
+	flags:            func(nzcv uint64) uint64 { return nzcv },
+	nzcv:             func(flags uint64) uint64 { return flags },
+	word:             flagsWord{z: nzcvZ, c: nzcvC, v: nzcvV},
 	patchLink: func(t *translation, at int, x uint32) {
 		// MOVZ x17, #x & 0xffff; MOVK x17, #x >> 16, LSL #16.
 		t.words[at] = t.words[at]&^(0xffff<<5) | (x&0xffff)<<5
@@ -536,7 +553,7 @@ func (b *builder) insn(i insn) bool {
 			switch i.sys {
 			case sysTPIDR:
 				b.a.ldrImm(3, r, regS, 8*miscTPIDR)
-			case sysNZCV:
+			case sysNZCV, sysFlags:
 				b.a.mrsNZCV(r)
 			case sysConst:
 				b.a.movConst(r, i.constVal)
@@ -559,7 +576,7 @@ func (b *builder) insn(i insn) bool {
 		switch i.sys {
 		case sysTPIDR:
 			b.a.strImm(3, r, regS, 8*miscTPIDR)
-		case sysNZCV:
+		case sysNZCV, sysFlags:
 			b.a.msrNZCV(r)
 		case sysFPCR, sysFPSR:
 			// The bits kwemu keeps (its FPCR_MASK, FPSR_MASK); FPCR's
