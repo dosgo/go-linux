@@ -2,6 +2,7 @@ package translate
 
 import (
 	"fmt"
+	mathbits "math/bits"
 	"sync"
 )
 
@@ -33,10 +34,13 @@ import (
 //     computation, but for CNTVCT_EL0's SUB of r14 from the counter word:
 //     a count of instructions, never an address, whose flags are the
 //     runtime's.
-//   - r15, rsp, rbp, rbx, r12 and r13 are never written; r14 only by the
-//     charge of the budget (the first instruction, and each meter) and
-//     refunds, which give back less than the charge on any path; every
-//     cycle passes the first instruction.
+//   - The host registers of the guest's (x86Pins) hold guest values
+//     wherever the block goes on to another block, as they do where it
+//     starts.
+//   - r15, rsp and rbp are never written; r14 only by the charge of the
+//     budget (the first instruction, and each meter) and refunds, which
+//     give back less than the charge on any path; every cycle passes the
+//     first instruction.
 //   - A division never faults: its divisor was tested nonzero (and not
 //     -1, for IDIV) and its dividend's high half is 0 (DIV) or the sign
 //     of its low half (IDIV) on every path to it.
@@ -72,7 +76,7 @@ type x86Scratch struct {
 	in     []xregs
 	has    []bool
 	queued []bool
-	work   []int
+	done   []int
 	color  []uint8
 	stack  []cycleFrame
 	edges  []xedge
@@ -95,6 +99,8 @@ const (
 	xkCode          // the address of block position cval
 	xkVRegs         // the address of the guest's V registers (miscVRegs)
 	xkFPState       // miscFPState: whether the guest's MXCSR is loaded, to test only
+	xkFlagsAH       // rax after LAHF: the guest's flags in AH, the rest anything
+	xkFlags         // and after SETcc of AL: the guest's in the low 16 bits
 )
 
 // Annotations of a guest value derived from an access's address (org:
@@ -124,6 +130,9 @@ type xval struct {
 	w     bool // annSign: of a 64-bit dividend
 	// nz, nm1: tested nonzero, not -1, at 32 bits ([0]) or 64 ([1]).
 	nz, nm1 [2]bool
+	// aligned: a multiple of 1 << aligned: tested, or low bits of one that
+	// was.
+	aligned uint8
 }
 
 // Flags the verifier follows.
@@ -133,8 +142,14 @@ const (
 	fBudget  // the charge of the budget
 	fTest    // TEST reg, reg (reg, ver, w)
 	fCmpM1   // CMP reg, -1 (reg, ver, w)
+	fLowBits // TEST reg, last (reg, ver), last one less than a power of 2
 	fStub    // a floating-point stub's own (x86stubs.go)
 	fFPState // TEST of miscFPState
+	fIRQ     // TEST of the interrupt word
+	// fOnly: the flag that condition cc and its negation read is a guest
+	// computation's, the rest the runtime's: BT writes CF alone, BSR
+	// defines ZF alone.
+	fOnly
 	// fRuntime: flags of the runtime's that nothing may read, neither a
 	// branch nor a computation: those of a refund of the budget, or a CMC
 	// of the runtime's flags.
@@ -150,13 +165,14 @@ type xflags struct {
 	ver  int32
 	w    bool
 	eq   bool // fTag: known equal on this path
+	cc   xcond
 }
 
-// xregs is what the registers hold: the scratch registers (scratchX86)
-// in r; r15 is the state and r14 the budget throughout, and no other
-// register is written.
+// xregs is what the registers hold: those blocks write (scratchX86) in r;
+// r15 is the state and r14 the budget throughout, and no other register is
+// written.
 type xregs struct {
-	r        [9]xval
+	r        [12]xval
 	f        xflags
 	refunded int
 	// xmm: the XMM registers (bits; 0-7) that hold guest values on
@@ -169,8 +185,8 @@ type xregs struct {
 	fp bool
 }
 
-// xScratch are the scratch registers, in the order of xregs.r.
-var xScratch = [9]xreg{rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11}
+// xScratch are the registers blocks write, in the order of xregs.r.
+var xScratch = [12]xreg{rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11, rbx, r12, r13}
 
 // xSlot is the place of each register in xregs.r, -1 for others.
 var xSlot = func() (s [16]int8) {
@@ -218,9 +234,15 @@ func (a *xregs) join(b *xregs) bool {
 			changed = true
 		}
 	}
-	if a.f != b.f && a.f.k != fUnknown {
-		a.f = xflags{}
-		changed = true
+	if a.f != b.f {
+		j := xflags{}
+		if hostFlags(a.f) || hostFlags(b.f) {
+			j.k = fRuntime // the runtime's on one path: nothing may read them
+		}
+		if a.f != j {
+			a.f = j
+			changed = true
+		}
 	}
 	if x := a.xmm & b.xmm; x != a.xmm {
 		a.xmm = x
@@ -329,30 +351,38 @@ func (v *x86verifier) run() error {
 	for k := range v.in[0].r {
 		v.in[0].r[k] = xval{k: xkUnknown, ver: -1}
 	}
+	for _, p := range x86Pins(v.t.marks != nil) {
+		v.in[0].set(p.r, xval{k: xkGuest, ver: -1})
+	}
 	v.has[0] = true
-	work := append(sc.work[:0], 0)
-	defer func() { sc.work = work[:0] }()
 	sc.queued = sized(sc.queued, n)
 	queued := sc.queued
 	queued[0] = true
-	for len(work) > 0 {
-		k := work[len(work)-1]
-		work = work[:len(work)-1]
-		queued[k] = false
-		outs, err := v.step(k, v.in[k])
-		if err != nil {
-			return err
-		}
-		for _, o := range outs {
-			if !v.has[o.to] {
-				v.in[o.to] = o.r
-				v.has[o.to] = true
-			} else if !v.in[o.to].join(&o.r) {
+	// Each instruction after all that go on to it (cycles: the reverse of
+	// the order it was done with them in), and again only if what a branch
+	// back to the start brings changes what holds there.
+	for again := true; again; {
+		again = false
+		for j := n - 1; j >= 0; j-- {
+			k := sc.done[j]
+			if !queued[k] {
 				continue
 			}
-			if !queued[o.to] {
+			queued[k] = false
+			outs, err := v.step(k, v.in[k])
+			if err != nil {
+				return err
+			}
+			for o := range outs {
+				o := &outs[o]
+				if !v.has[o.to] {
+					v.in[o.to] = o.r
+					v.has[o.to] = true
+				} else if !v.in[o.to].join(&o.r) {
+					continue
+				}
 				queued[o.to] = true
-				work = append(work, o.to)
+				again = again || o.to == 0
 			}
 		}
 	}
@@ -447,7 +477,8 @@ func (v *x86verifier) charges() error {
 }
 
 // cycles checks that every cycle passes instruction 0, and keeps each
-// instruction's targets (tg).
+// instruction's targets (tg) and the order it was done with them in
+// (done): each after its targets, but for instruction 0 as one.
 func (v *x86verifier) cycles() error {
 	n := len(v.ins)
 	sc := v.s
@@ -464,6 +495,7 @@ func (v *x86verifier) cycles() error {
 	color := sc.color
 	stack := sc.stack[:0]
 	defer func() { sc.stack = stack[:0] }()
+	sc.done = sc.done[:0]
 	for root := range n {
 		if color[root] != 0 {
 			continue
@@ -480,6 +512,7 @@ func (v *x86verifier) cycles() error {
 			}
 			if f.next == int(ts.n) {
 				color[f.i] = 2
+				sc.done = append(sc.done, f.i)
 				stack = stack[:len(stack)-1]
 				continue
 			}
@@ -497,12 +530,27 @@ func (v *x86verifier) cycles() error {
 	return nil
 }
 
-func scratchX86(r xreg) bool {
-	switch r {
-	case rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11:
-		return true
+func scratchX86(r xreg) bool { return xSlot[r&15] >= 0 }
+
+// pinned says whether the host register r is a guest register's.
+func (v *x86verifier) pinned(r xreg) bool {
+	for _, p := range x86Pins(v.t.marks != nil) {
+		if p.r == r {
+			return true
+		}
 	}
 	return false
+}
+
+// pinsHeld refuses to leave the block for another one unless the guest's
+// registers' host registers hold guest values.
+func (v *x86verifier) pinsHeld(k int, r *xregs) error {
+	for _, p := range x86Pins(v.t.marks != nil) {
+		if !isGuestVal(r.get(p.r)) {
+			return v.fail(k, "register %d, a guest register's, left with no guest value", p.r)
+		}
+	}
+	return nil
 }
 
 func isGuestVal(x xval) bool { return x.k == xkGuest }
@@ -515,14 +563,18 @@ func guestSlot(m mem) bool {
 // vregsAccess says whether m is an access of bytes within the guest's
 // V registers (512 bytes at the address miscVRegs holds) or of its FPCR
 // or FPSR (4 bytes each, before them in struct kw_regs), which hold guest
-// values only.
-func vregsAccess(r *xregs, m mem, bytes int32) bool {
+// values only; or, of an x86 guest's block, of the high halves of its YMM
+// registers (gxVecs).
+func vregsAccess(r *xregs, m mem, x86 bool, bytes int32) bool {
 	if m.index != rsp || m.base == xS || r.get(m.base).k != xkVRegs {
 		return false
 	}
 	fpcr, fpsr := int32(regsFPCR-regsV), int32(regsFPSR-regsV)
 	// In 64 bits: a displacement near 2^31 must not wrap past the bound.
 	end := int64(m.disp) + int64(bytes)
+	if x86 && m.disp >= upperOffset-gxVOffset && end <= upperOffset-gxVOffset+16*16 {
+		return true
+	}
 	return m.disp >= 0 && end <= 512 || bytes == 4 && (m.disp == fpcr || m.disp == fpsr)
 }
 
@@ -554,7 +606,21 @@ func tlbPlace(m mem, plus int32) (int32, bool) {
 // hostFlags says whether the flags are of the runtime's own operations
 // (the budget, a TLB tag), which must not reach a guest value.
 func hostFlags(f xflags) bool {
-	return f.k == fBudget || f.k == fTag || f.k == fStub || f.k == fFPState || f.k == fRuntime
+	return f.k == fBudget || f.k == fTag || f.k == fStub || f.k == fFPState || f.k == fIRQ || f.k == fOnly || f.k == fRuntime
+}
+
+// shiftsNone says whether a shift by a constant is one by 0, of which the
+// processor takes the low 5 bits (6 of a 64-bit operand's).
+func (i xinsn) shiftsNone() bool {
+	if i.w {
+		return i.imm&63 == 0
+	}
+	return i.imm&31 == 0
+}
+
+// hostFlag says whether condition cc reads a flag of the runtime's.
+func hostFlag(f xflags, cc xcond) bool {
+	return hostFlags(f) && !(f.k == fOnly && f.cc == cc&^1)
 }
 
 // halfX86 is the TLB half (tlbOffset: read, tlbOffset+16: write) of a
@@ -574,6 +640,23 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 	get := func(g xreg) xval { return r.get(g) }
 	fresh := func() xval { return xval{k: xkGuest, ver: int32(k)} }
 	clobber := func() { r.f = xflags{} }
+	// partly: the instruction leaves some flags as they were, or undefined,
+	// which may be the same: the runtime's stay so.
+	partly := func() {
+		if hostFlags(r.f) {
+			r.f = xflags{k: fRuntime}
+		} else {
+			clobber()
+		}
+	}
+	// only: as partly, but it writes the flag of condition cc.
+	only := func(cc xcond) {
+		if hostFlags(r.f) {
+			r.f = xflags{k: fOnly, cc: cc}
+		} else {
+			clobber()
+		}
+	}
 	guestIn := func(gs ...xreg) error {
 		for _, g := range gs {
 			if !isGuestVal(get(g)) {
@@ -612,11 +695,18 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 		if s.k != xkGuest {
 			return nil, v.fail(k, "a move of a value that is no guest value")
 		}
+		// Of a guest register's host register the copy is a value of its
+		// own, as a load of it from the state is: one version whichever
+		// path wrote the register, and an address like any other however
+		// the guest computed it.
+		if v.pinned(i.reg) {
+			return v.wrote(k, &r, i.rm, fresh(), all)
+		}
 		x := s
 		if !i.w {
 			x = fresh()
 			if s.ann == annNone && s.ver >= 0 && i.rm != i.reg {
-				x.ann, x.org = annLow, s.ver
+				x.ann, x.org, x.aligned = annLow, s.ver, s.aligned
 			}
 		}
 		return v.wrote(k, &r, i.rm, x, all)
@@ -651,7 +741,7 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 			return all(r)
 		}
 		// rm = rm op reg.
-		if (aluOp(i.sub) == aluAdc || aluOp(i.sub) == aluSbb) && hostFlags(r.f) {
+		if (aluOp(i.sub) == aluAdc || aluOp(i.sub) == aluSbb) && hostFlag(r.f, ccB) {
 			return nil, v.fail(k, "an add or subtract with a carry of the runtime's")
 		}
 		if aluOp(i.sub) == aluXor && i.rm == i.reg {
@@ -713,7 +803,7 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 			return v.wrote(k, &r, i.rm, y, all)
 		case aluOp(i.sub) == aluAnd && i.imm == 0xfff && !i.w && x.ann == annLow:
 			y := fresh()
-			y.ann, y.org = annOffset, x.org
+			y.ann, y.org, y.aligned = annOffset, x.org, x.aligned
 			return v.wrote(k, &r, i.rm, y, all)
 		}
 		return v.wrote(k, &r, i.rm, fresh(), all)
@@ -726,7 +816,7 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 		if err := guestIn(g); err != nil {
 			// The interrupt word's test.
 			if get(g).k == xkIRQ && i.op == xTest && i.reg == g {
-				clobber()
+				r.f = xflags{k: fIRQ}
 				return all(r)
 			}
 			return nil, err
@@ -739,6 +829,8 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 			if i.reg == g {
 				r.f = xflags{k: fTest, reg: g, ver: get(g).ver, w: i.w}
 			}
+		} else if i.imm > 0 && i.imm < 0xfff && i.imm&(i.imm+1) == 0 {
+			r.f = xflags{k: fLowBits, reg: g, ver: get(g).ver, last: int32(i.imm)}
 		}
 		return all(r)
 	case xShiftImm, xShiftCL:
@@ -751,7 +843,12 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 				return nil, err
 			}
 		}
-		clobber()
+		// A count of 0 changes no flag, a rotation CF and OF alone.
+		if i.op == xShiftCL || i.shiftsNone() || shiftOp(i.sub) == shRor || shiftOp(i.sub) == shRol {
+			partly()
+		} else {
+			clobber()
+		}
 		y := fresh()
 		if i.op == xShiftImm && i.w {
 			switch {
@@ -769,9 +866,16 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 		if err := guestIn(i.rm); err != nil {
 			return nil, err
 		}
-		clobber()
 		switch unOp(i.sub) {
-		case unNot, unNeg:
+		case unNot: // no flag
+			return v.wrote(k, &r, i.rm, fresh(), all)
+		case unNeg:
+			clobber()
+		default:
+			partly()
+		}
+		switch unOp(i.sub) {
+		case unNeg:
 			return v.wrote(k, &r, i.rm, fresh(), all)
 		case unMul, unImul:
 			if err := guestIn(rax); err != nil {
@@ -808,11 +912,14 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 		if err := guestIn(i.reg, i.rm); err != nil {
 			return nil, err
 		}
-		if i.op == xCmov && hostFlags(r.f) {
+		if i.op == xCmov && hostFlag(r.f, i.cc) {
 			return nil, v.fail(k, "a CMOV on flags of the runtime's")
 		}
-		if i.op != xCmov {
-			clobber()
+		switch i.op {
+		case xImul:
+			partly()
+		case xBsr:
+			only(ccE)
 		}
 		return v.wrote(k, &r, i.reg, fresh(), all)
 	case xCqo:
@@ -831,13 +938,41 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 		if err := guestIn(i.reg, i.rm); err != nil {
 			return nil, err
 		}
-		clobber()
+		if i.shiftsNone() {
+			partly()
+		} else {
+			clobber()
+		}
 		return v.wrote(k, &r, i.rm, fresh(), all)
-	case xSetcc:
+	case xLahf:
 		if hostFlags(r.f) {
+			return nil, v.fail(k, "a LAHF of flags of the runtime's")
+		}
+		return v.wrote(k, &r, rax, xval{k: xkFlagsAH, ver: -1}, all)
+	case xSahf:
+		// All but OF, which stays whose it is.
+		if err := guestIn(rax); err != nil {
+			return nil, err
+		}
+		if hostFlags(r.f) {
+			return nil, v.fail(k, "a SAHF that leaves OF of the runtime's")
+		}
+		clobber()
+		return all(r)
+	case xAddAL:
+		if err := guestIn(rax); err != nil {
+			return nil, err
+		}
+		clobber()
+		return v.wrote(k, &r, rax, fresh(), all)
+	case xSetcc:
+		if hostFlag(r.f, i.cc) {
 			return nil, v.fail(k, "a SETcc of flags of the runtime's")
 		}
 		x := get(i.rm)
+		if x.k == xkFlagsAH {
+			return v.wrote(k, &r, i.rm, xval{k: xkFlags, ver: -1}, all)
+		}
 		if !x.known || x.cval != 0 {
 			return nil, v.fail(k, "a SETcc into a register not cleared first")
 		}
@@ -851,10 +986,13 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 				return nil, err
 			}
 		}
-		clobber()
+		only(ccB)
 		return all(r)
 	case xCmc:
 		// It flips CF alone: the others stay whose they are.
+		if r.f.k == fOnly && r.f.cc == ccB {
+			return all(r)
+		}
 		if hostFlags(r.f) {
 			r.f = xflags{k: fRuntime}
 		} else {
@@ -881,7 +1019,7 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 				// CASP of X registers: a store of guest values (r9, r11)
 				// at a checked address, compared with guest values (rax,
 				// r10), which takes what the memory held (rax, rdx). rcx,
-				// rsi and r10 (the host's rbx) are the stub's.
+				// rsi and r10 (what rbx held) are the stub's.
 				if err := guestIn(rax, r10, r9, r11); err != nil {
 					return nil, err
 				}
@@ -950,8 +1088,14 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 		if i.mxcsr && !r.fp {
 			return nil, v.fail(k, "floating point where the guest's MXCSR may not be loaded")
 		}
-		if (i.op == xSSELoad || i.op == xSSEStore) && !vregsAccess(&r, i.m, 16) {
-			return nil, v.fail(k, "an XMM register's access to other than the guest's V registers")
+		if (i.op == xSSELoad || i.op == xSSEStore) && (i.mAligned || !vregsAccess(&r, i.m, v.t.marks != nil, 16)) {
+			if err := v.guestAccess(k, &r, i.m, 16, i.op == xSSEStore); err != nil {
+				return nil, err
+			}
+			// MOVDQA faults on an address that is not aligned (the page is).
+			if i.mAligned && (get(i.m.index).aligned < 4 || i.m.disp&15 != 0) {
+				return nil, v.fail(k, "an aligned access whose address was not tested aligned")
+			}
 		}
 		if i.xread&^r.xmm != 0 {
 			return nil, v.fail(k, "a read of an XMM register the block has not written")
@@ -977,7 +1121,7 @@ func (v *x86verifier) step(k int, r xregs) ([]xedge, error) {
 		if !x.known || x.cval%2 != 0 || x.cval < uint64(linkIndex(uint32(v.linksLo))) || x.cval >= uint64(linkIndex(uint32(min(v.links, maxLinks)))) {
 			return nil, v.fail(k, "a link through no slot of the CPU's")
 		}
-		return nil, nil
+		return nil, v.pinsHeld(k, &r)
 	}
 	return nil, v.fail(k, "an instruction blocks do not have")
 }
@@ -1006,6 +1150,9 @@ func (v *x86verifier) instrAt(p int) (int, bool) {
 func (v *x86verifier) load(k int, r *xregs, i xinsn, all func(xregs) ([]xedge, error)) ([]xedge, error) {
 	if !i.isMem {
 		// MOVZX, MOVSX of a register.
+		if r.get(i.rm).k == xkFlags && i.size == 2 { // the guest's bits alone
+			return v.wrote(k, r, i.reg, xval{k: xkGuest, ver: int32(k)}, all)
+		}
 		if !isGuestVal(r.get(i.rm)) {
 			return nil, v.fail(k, "an extension of a value that is no guest value")
 		}
@@ -1014,14 +1161,14 @@ func (v *x86verifier) load(k int, r *xregs, i xinsn, all func(xregs) ([]xedge, e
 	m := i.m
 	guest := xval{k: xkGuest, ver: int32(k)}
 	switch {
-	case i.op == xLoad && guestField(m):
+	case i.op == xLoad && guestField(m), i.op == xLoadExt && i.size == 2 && !i.signed && stateField(m, miscNZCV):
 		return v.wrote(k, r, i.reg, guest, all)
 	case i.op == xLoad && i.w && stateField(m, miscCounter):
 		// CNTVCT_EL0 plus the budget (x86translate.go, sysCounter).
 		return v.wrote(k, r, i.reg, guest, all)
 	case i.op == xLoad && i.w && stateField(m, miscVRegs):
 		return v.wrote(k, r, i.reg, xval{k: xkVRegs, ver: -1}, all)
-	case vregsAccess(r, m, int32(i.size)):
+	case vregsAccess(r, m, v.t.marks != nil, int32(i.size)):
 		return v.wrote(k, r, i.reg, guest, all)
 	case i.op == xLoad && i.w && stateField(m, miscFPState):
 		// Whether the guest's MXCSR is loaded (stubFPLoad): the runtime's,
@@ -1052,11 +1199,14 @@ func (v *x86verifier) load(k int, r *xregs, i xinsn, all func(xregs) ([]xedge, e
 // store checks a store: of a guest value, to a guest register, NZCV,
 // TPIDR, or the guest's memory.
 func (v *x86verifier) store(k int, r *xregs, i xinsn, all func(xregs) ([]xedge, error)) ([]xedge, error) {
+	m := i.m
+	if x := r.get(i.reg); stateField(m, miscNZCV) && i.size == 2 && (x.k == xkFlags || isGuestVal(x)) {
+		return all(*r)
+	}
 	if !isGuestVal(r.get(i.reg)) {
 		return nil, v.fail(k, "a store of a value that is no guest value")
 	}
-	m := i.m
-	if vregsAccess(r, m, int32(i.size)) {
+	if vregsAccess(r, m, v.t.marks != nil, int32(i.size)) {
 		return all(*r)
 	}
 	if guestField(m) {
@@ -1099,8 +1249,10 @@ func (v *x86verifier) jcc(k int, r xregs) ([]xedge, error) {
 	ts := v.tg[k].t
 	fall, taken := r, r
 	switch r.f.k {
-	case fRuntime:
-		return nil, v.fail(k, "a branch on flags of the runtime's")
+	case fRuntime, fOnly:
+		if hostFlag(r.f, i.cc) {
+			return nil, v.fail(k, "a branch on flags of the runtime's")
+		}
 	case fTag:
 		// Equal on the JNE's fall-through, the JE's branch; a checked
 		// page loaded before the branch (the second way's) is checked
@@ -1143,6 +1295,21 @@ func (v *x86verifier) jcc(k int, r xregs) ([]xedge, error) {
 				neEdge.set(r.f.reg, x)
 			}
 		}
+	case fLowBits:
+		// All 0 on the JNE's fall-through, JE's branch.
+		var eqEdge *xregs
+		switch i.cc {
+		case ccNE:
+			eqEdge = &fall
+		case ccE:
+			eqEdge = &taken
+		}
+		if eqEdge != nil {
+			if x := eqEdge.get(r.f.reg); x.k == xkGuest && x.ver == r.f.ver && x.ver >= 0 {
+				x.aligned = uint8(mathbits.OnesCount32(uint32(r.f.last)))
+				eqEdge.set(r.f.reg, x)
+			}
+		}
 	case fFPState:
 		// Loaded on the JNE's branch, the JE's fall-through.
 		switch i.cc {
@@ -1173,6 +1340,7 @@ func (v *x86verifier) toStub(k int, r xregs, s int) error {
 		if c.k != xkGuest {
 			return v.fail(k, "a dispatch to a pc that is no guest value")
 		}
+		return v.pinsHeld(k, &r)
 	case stubBudget:
 		if !v.budgetExit[k] || r.refunded != 0 || c.k != xkCode || !(c.cval == 0 || v.metered && v.isSite(int(c.cval))) {
 			return v.fail(k, "a budget exit other than a charge's")

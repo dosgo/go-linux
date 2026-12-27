@@ -35,8 +35,9 @@ are ordinary Linux programs for arm64 or amd64.
   restores in 2 to 3 ms, and a PostgreSQL restored from one takes
   connections 46 ms later.
 - **JIT.** Two opt-in JITs compile the guest's code to native code:
-  `BasicBlockJIT` translates each basic block once it has run a few
-  times, to arm64 or x86-64 code (on an arm64 host a shell loop 12.8
+  `BasicBlockJIT` translates each basic block as it is first run
+  (on an amd64 host, once it has run a few times), to arm64 or x86-64
+  code (on an arm64 host a shell loop 12.8
   times as fast, `sha256sum` 12 times), and `RegionJIT` compiles regions
   of hot code through WebAssembly on arm64 hosts (2.1 and 6 times). Both prove each piece of code they
   make on its machine code, to keep its memory accesses in the guest's
@@ -63,7 +64,7 @@ are ordinary Linux programs for arm64 or amd64.
 | Host systems | macOS, Linux, and Windows in part (see Requirements); amd64 and arm64 | Linux (macOS and Windows through a Linux VM) | Linux | Linux |
 | Kernel of the workload | its own Linux, in the process | the host's | gVisor's own, a reimplementation of Linux's system calls in user space | its own Linux, in a VM |
 | Isolation | a machine of its own; nothing of the host but what the `Config` grants | namespaces, cgroups, seccomp | system calls answered by a user-space kernel | hardware virtualization |
-| Workload's processor | emulated arm64 and amd64, on any host's processor (JIT for arm64 programs, opt-in on amd64 and arm64 Linux and macOS hosts) | native | native | native |
+| Workload's processor | emulated arm64 and amd64, on any host's processor (JIT, opt-in on amd64 and arm64 Linux and macOS hosts) | native | native | native |
 | Images | OCI, linux/arm64 and linux/amd64 | OCI | OCI | a root file system image |
 | One self-contained binary | yes, with the image embedded | no | no | no |
 
@@ -221,8 +222,9 @@ What does not work as with docker:
 - Images have to have a **linux/arm64** or a **linux/amd64** variant,
   whatever the host's processor: the kernel unkernel builds runs its
   programs on kwemu, which emulates both. The arm64 variant is taken
-  where there is one, since it runs faster: the JITs compile arm64 code
-  only, and amd64 programs are always interpreted. `oci.Options.Platform`
+  where there is one, since it runs faster: kwemu interprets it in a
+  quarter to a half of the time, and `RegionJIT` compiles arm64 code only
+  (`BasicBlockJIT` translates both). `oci.Options.Platform`
   (`golinux run --platform linux/amd64`) asks for the other. On an arm64
   host only one of a machine's processors at a time runs amd64 programs,
   which count on an order of memory accesses that arm64 does not keep. An
@@ -401,16 +403,20 @@ are off by default, since they map executable memory into the process
 and compile code the guest chooses.
 
 - `BasicBlockJIT` translates each basic block of the guest's code
-  (straight-line code up to a branch) once it has run four times, and
-  direct branches are linked block to block. On an arm64 host,
+  (straight-line code up to a branch) as it is first run (on an
+  amd64 host, where a translation costs more, the fourth time), and
+  direct branches are linked block to block. Code in a page whose content
+  keeps changing is translated after more runs. The translations of a
+  page of code are kept by its content, and run again in every process
+  that has that code at that address, one started later too. On an arm64 host,
   whose processor is the guest's, most instructions are copied, with
   their memory accesses checked against the guest's page tables: a shell
   loop ran 12.8 times as fast, `sort` 4.1 times, `sha256sum` 12 times,
   starting a program 1.4 times, and writing and reading a 32 MiB file
   1.1 times (after its first runs, which translate). On an amd64 host
   each instruction is translated to x86-64 code, vector ones to SSE or
-  to general registers: on a GitHub runner (AMD EPYC 7763) a shell loop
-  ran 4.9 times as fast, `sha256sum` 3.1 times and `gzip` 6.3 times.
+  to general registers: on a GitHub runner (Intel Xeon 6975P) a shell
+  loop ran 6.1 times as fast, `sha256sum` 4.3 times and `gzip` 6 times.
   Every instruction the emulator runs is translated but reads of the
   ID registers that say which optional features the kernel enabled,
   the forms the architecture leaves unpredictable, which
@@ -429,6 +435,15 @@ and compile code the guest chooses.
   memory (or of the unmapped page at address 0), reaching at most the few
   bytes just past it. Mispredicted branch targets (variant 2) are left to
   the processor's and the operating system's defenses.
+  The code of linux/amd64 images is translated in the same way, to the
+  code of either host: on GitHub runners a shell loop of an amd64 image
+  ran 10.2 times as fast on an arm64 host and 7.5 times on an amd64 one
+  (Intel Xeon 6975P), `sha256sum` 17 and 10.5 times, and a recursive
+  function in CPython 19 and 11.8 times. kwemu still runs 32-bit programs, x87
+  instructions (`long double` in C: musl's `printf` uses them for every
+  floating-point number, and a pipeline of `seq`, which prints one a
+  line, and `gzip` ran only 2 to 3 times as fast) and some rare ones (PDEP, PEXT, PUSHF, POPF, rotates
+  through the carry by more than one).
 - `RegionJIT` compiles regions of hot code: once a block has run 2^17
   instructions, the emulator compiles it with the hot blocks it branches
   to into WebAssembly, which the host compiles to native code. A shell

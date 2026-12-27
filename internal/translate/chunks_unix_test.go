@@ -57,9 +57,6 @@ func TestBlocksInTheLastChunk(t *testing.T) {
 	)
 	m.mapPage(va, code, pteR|pteX)
 	m.mapPage(data, d, pteR|pteW)
-	for k := range uint64(7) {
-		m.hot(va + 4*k)
-	}
 	le.PutUint64(m.mem[d:], 0x1234)
 	le.PutUint64(m.mem[testRegs+8*19:], data)
 	r := &m.cpu.arena.ring
@@ -78,7 +75,7 @@ func TestBlocksInTheLastChunk(t *testing.T) {
 		if b.n > 0 {
 			n++
 			if int(b.addr) < last+r.start {
-				t.Errorf("the block at %#x is at offset %#x, not after the last chunk's stubs", b.pc, b.addr)
+				t.Errorf("the block at %#x is at offset %#x, not after the last chunk's stubs", b.pc(), b.addr)
 			}
 		}
 	}
@@ -100,8 +97,6 @@ func TestEvictionLeavesNoWayIn(t *testing.T) {
 	m.put(b, 0x91000400, 0x14000000|uint32(back/4)&0x3ffffff)
 	m.mapPage(va, a, pteR|pteX)
 	m.mapPage(vb, b, pteR|pteX)
-	m.hot(va)
-	m.hot(vb)
 	run := func(pc uint64, want uint64) {
 		t.Helper()
 		for range 2 {
@@ -135,7 +130,6 @@ func TestEvictionLeavesNoWayIn(t *testing.T) {
 	if !k.empty(0) || len(m.cpu.chunks[0].blocks) != 0 || m.cpu.stats.Evictions != 1 {
 		t.Fatalf("chunk 0 not emptied: %d blocks, %d evictions", len(m.cpu.chunks[0].blocks), m.cpu.stats.Evictions)
 	}
-	m.hot(va) // its record went with the chunk: translated anew
 	run(vb, 1)
 	run(va, 1)
 }
@@ -185,12 +179,10 @@ func TestEvictionUndoesLinksWithinAPage(t *testing.T) {
 	m.put(a, 0xd2800020, 0xd4000001)      // va: movz x0, #1; svc #0
 	m.put(a+0x10, 0x91000400, 0x17fffffb) // va+0x10: add x0, x0, #1; b va (-0x14)
 	m.mapPage(va, a, pteR|pteX)
-	m.hot(va)
 	if ev := m.run(va); ev != evSyscall {
 		t.Fatalf("event %d", ev)
 	}
 	m.cpu.arena.ring.advance()
-	m.hot(va + 0x10)
 	for range 2 {
 		if ev := m.run(va + 0x10); ev != evSyscall || m.reg(0) != 1 {
 			t.Fatalf("event %d, x0 %d", ev, m.reg(0))
@@ -222,7 +214,6 @@ func TestPageListsHoldLiveBlocks(t *testing.T) {
 		for _, p := range []struct{ lin, x0 uint64 }{{a, 1}, {b, 2}} {
 			m.mapPage(va, p.lin, pteR|pteX)
 			c.FlushRange(va, va+pageSize)
-			m.hot(va)
 			if ev := m.run(va); ev != evSyscall || m.reg(0) != p.x0 {
 				t.Fatalf("cycle %d: event %d, x0 %d; want a system call with x0 %d", i, ev, m.reg(0), p.x0)
 			}
@@ -232,8 +223,13 @@ func TestPageListsHoldLiveBlocks(t *testing.T) {
 		}
 	}
 	for _, lin := range []uint64{a, b} {
-		if p := c.pages[lin]; p != nil && len(p.ids) > 1 {
-			t.Errorf("page %#x lists %d blocks; want its one", lin, len(p.ids))
+		if p := c.pages[lin]; p != nil && len(p.users) > 1 {
+			t.Errorf("page %#x lists %d users; want one at most", lin, len(p.users))
+		}
+	}
+	for _, v := range c.vpages[va>>12].versions {
+		if len(v.ids) != 1 {
+			t.Errorf("a version of the page lists %d blocks; want its one", len(v.ids))
 		}
 	}
 	if c.stats.Evictions == 0 {
@@ -249,7 +245,6 @@ func TestEmptiedChunkTakesCodeAgain(t *testing.T) {
 	a := m.page()
 	m.put(a, 0xd2800020, 0x91000400, 0xd4000001) // movz x0, #1; add x0, x0, #1; svc #0
 	m.mapPage(va, a, pteR|pteX)
-	m.hot(va)
 	if ev := m.run(va); ev != evSyscall || m.reg(0) != 2 {
 		t.Fatalf("event %d, x0 %d", ev, m.reg(0))
 	}
@@ -258,7 +253,6 @@ func TestEmptiedChunkTakesCodeAgain(t *testing.T) {
 	m.cpu.evict(0)
 	r.cur = r.n - 1 // the next chunk is the emptied one
 	r.fill[r.cur] = arenaChunk
-	m.hot(va)
 	for range 2 {
 		if ev := m.run(va); ev != evSyscall || m.reg(0) != 2 {
 			t.Fatalf("from the emptied chunk: event %d, x0 %d", ev, m.reg(0))
